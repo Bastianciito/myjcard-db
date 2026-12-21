@@ -1,0 +1,6 @@
+CLAUDE.md
+.claude/
+.env
+.env.*
+!.env.example
+.DS_Store
