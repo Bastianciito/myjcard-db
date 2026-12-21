@@ -18,3 +18,7 @@ just check
 ## Contributing
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org). Secrets never enter the repository: `gitleaks` scans every commit.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE).
