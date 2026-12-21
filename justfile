@@ -21,7 +21,7 @@ test: build
     tests/privileges.sh {{ test_image }}
 
 up: _env (_require "docker")
-    {{ compose }} up --build --detach --wait
+    {{ compose }} up -d --wait --build
 
 down: (_require "docker")
     {{ compose }} down
