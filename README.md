@@ -7,8 +7,10 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 | Path | Purpose |
 |------|---------|
 | `image/Dockerfile` | Official `postgres:18` image pinned by digest, running as `postgres` |
+| `image/entrypoint.sh` | Wraps the official entrypoint: validates every input before initdb and refuses a half-initialised data directory |
+| `image/lib/inputs.sh` | Input validation shared by the entrypoint and the initdb scripts |
 | `image/postgresql.conf` | Server configuration |
-| `image/initdb/` | First-start scripts: `pg_hba.conf`, roles, database privileges, extensions |
+| `image/initdb/` | First-start scripts: `pg_hba.conf`, roles, database privileges, extensions, then the completion marker |
 | `compose.dev.yaml` | Local database on `127.0.0.1:5432` |
 | `.env.example` | Development-only credentials |
 | `tests/privileges.sh` | Role, privilege and authentication test against throwaway containers |
@@ -37,7 +39,7 @@ Besides the superuser, only these four roles may connect, and only to database `
 | `PG_ALLOWED_CIDR` | Clients allowed over TCP: `samenet` (default), `samehost` or one valid IPv4 or IPv6 CIDR; anything else, or a `/0` prefix, aborts initialisation |
 | `POSTGRES_USER` | Must stay `postgres` (the default); any other value aborts initialisation |
 
-Each password comes from exactly one of the two variables; initialisation aborts when one is missing or both are set. Every connection, socket included, authenticates with `scram-sha-256`. Slow statements are logged without their bind parameter values. The initdb scripts run only when the volume is empty, so changing them or `PG_ALLOWED_CIDR` needs `just reset` locally.
+Each password comes from exactly one of the two variables. `entrypoint.sh` checks every variable before initdb runs, so a missing password, both variables set, a bad `PG_ALLOWED_CIDR` or another superuser name stops the container before any data exists. The last initdb script leaves `myjcard-initdb-complete` in the data directory; a data directory without it is never started, so an interrupted initialisation leaves the database down, not open. Every connection, socket included, authenticates with `scram-sha-256`. Logs are terse and never carry bind parameter values or row content. The initdb scripts run only when the volume is empty, so changing them or `PG_ALLOWED_CIDR` needs `just reset` locally; volumes created before the completion marker existed need it too.
 
 ## Development
 
@@ -45,7 +47,7 @@ Requirements: `git`, [`just`](https://just.systems), [`pre-commit`](https://pre-
 
 | Recipe | Does |
 |--------|------|
-| `just up` | Rebuilds the image and starts the database, waiting until its healthcheck (`pg_isready` over TCP on `127.0.0.1`) passes; creates `.env` from `.env.example` if missing |
+| `just up` | `docker compose -f compose.dev.yaml up -d --wait --build`: rebuilds the image and waits until the healthcheck (`pg_isready` as `myjcard_app` over TCP on `127.0.0.1`) passes; creates `.env` from `.env.example` if missing |
 | `just down` | Stops it, keeping the data |
 | `just reset` | Deletes the volume and starts again from scratch |
 | `just psql [role]` | `psql` inside the container, as `myjcard_app` by default |
