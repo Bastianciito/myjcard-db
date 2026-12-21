@@ -1,13 +1,45 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+compose := "docker compose -f compose.dev.yaml"
+test_image := "myjcard-db:test"
+
 default:
     @just --list
 
 hooks: (_require "pre-commit")
     pre-commit install --install-hooks --hook-type pre-commit --hook-type commit-msg
 
-check: (_require "pre-commit")
+check: lint test
+
+lint: (_require "pre-commit")
     pre-commit run --all-files
+
+build: (_require "docker")
+    docker build --tag {{ test_image }} image
+
+test: build
+    tests/privileges.sh {{ test_image }}
+
+up: _env (_require "docker")
+    {{ compose }} up --detach --wait
+
+down: (_require "docker")
+    {{ compose }} down
+
+reset: _wipe up
+
+psql $role="myjcard_app": (_require "docker")
+    [[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
+    {{ compose }} exec postgres bash -c 'var="${1^^}_PASSWORD"; PGPASSWORD="${!var}" exec psql -h /var/run/postgresql -U "$1" -d myjcard' _ "$role"
+
+logs: (_require "docker")
+    {{ compose }} logs --follow postgres
+
+_wipe: (_require "docker")
+    {{ compose }} down --volumes
+
+_env:
+    @[ -f .env ] || { cp .env.example .env; echo "created .env from .env.example"; }
 
 _require +tools:
     @for tool in {{ tools }}; do command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }; done
