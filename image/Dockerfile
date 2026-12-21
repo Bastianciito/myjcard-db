@@ -4,8 +4,11 @@ ENV POSTGRES_DB=myjcard \
     POSTGRES_INITDB_ARGS=--auth=scram-sha-256
 
 COPY --chmod=0444 postgresql.conf /etc/postgresql/postgresql.conf
+COPY --chmod=0555 lib/ /usr/local/lib/myjcard/
+COPY --chmod=0555 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0555 initdb/ /docker-entrypoint-initdb.d/
 
 USER postgres
 
+ENTRYPOINT ["entrypoint.sh"]
 CMD ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]

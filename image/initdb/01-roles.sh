@@ -1,28 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-read_secret() {
-  local name="$1"
-  local file_name="${1}_FILE"
-  local value="${!name:-}"
-  local file="${!file_name:-}"
-  if [[ -n "$value" && -n "$file" ]]; then
-    printf 'error: %s and %s are mutually exclusive\n' "$name" "$file_name" >&2
-    return 1
-  fi
-  if [[ -n "$file" ]]; then
-    if [[ ! -r "$file" ]]; then
-      printf 'error: %s points to an unreadable file\n' "$file_name" >&2
-      return 1
-    fi
-    value="$(<"$file")"
-  fi
-  if [[ -z "$value" ]]; then
-    printf 'error: set %s or %s\n' "$name" "$file_name" >&2
-    return 1
-  fi
-  printf '%s' "$value"
-}
+source /usr/local/lib/myjcard/inputs.sh
 
 run_psql() {
   psql -X -q -w -v ON_ERROR_STOP=1 \
