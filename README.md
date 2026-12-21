@@ -17,13 +17,13 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 
 | Role | Can |
 |------|-----|
-| `postgres` | Superuser, used only by initdb; refused over TCP |
+| `postgres` | Superuser, used only by initdb; local socket only, refused over TCP |
 | `myjcard_owner` | Owns schema `app`, runs DDL (Alembic) |
 | `myjcard_app` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on tables of `myjcard_owner` in `app`, no DDL |
 | `myjcard_ro` | `USAGE` on `app`; `SELECT` only on views granted by their migration |
 | `myjcard_backup` | Member of `pg_read_all_data`, for `pg_dump` |
 
-Besides the superuser, only these four roles may connect to database `myjcard`. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects.
+Besides the superuser, only these four roles may connect, and only to database `myjcard`: `pg_hba.conf` admits no other database for them. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects.
 
 ## Configuration
 
@@ -34,9 +34,10 @@ Besides the superuser, only these four roles may connect to database `myjcard`. 
 | `MYJCARD_APP_PASSWORD` or `MYJCARD_APP_PASSWORD_FILE` | `myjcard_app` password |
 | `MYJCARD_RO_PASSWORD` or `MYJCARD_RO_PASSWORD_FILE` | `myjcard_ro` password |
 | `MYJCARD_BACKUP_PASSWORD` or `MYJCARD_BACKUP_PASSWORD_FILE` | `myjcard_backup` password |
-| `PG_ALLOWED_CIDR` | Clients allowed over TCP: `samenet` (default), `samehost` or one CIDR; `/0` is refused |
+| `PG_ALLOWED_CIDR` | Clients allowed over TCP: `samenet` (default), `samehost` or one valid IPv4 or IPv6 CIDR; anything else, or a `/0` prefix, aborts initialisation |
+| `POSTGRES_USER` | Must stay `postgres` (the default); any other value aborts initialisation |
 
-Each password comes from exactly one of the two variables; initialisation aborts when one is missing or both are set. Every connection, socket included, authenticates with `scram-sha-256`. The initdb scripts run only when the volume is empty, so changing them or `PG_ALLOWED_CIDR` needs `just reset` locally.
+Each password comes from exactly one of the two variables; initialisation aborts when one is missing or both are set. Every connection, socket included, authenticates with `scram-sha-256`. Slow statements are logged without their bind parameter values. The initdb scripts run only when the volume is empty, so changing them or `PG_ALLOWED_CIDR` needs `just reset` locally.
 
 ## Development
 
@@ -44,7 +45,7 @@ Requirements: `git`, [`just`](https://just.systems), [`pre-commit`](https://pre-
 
 | Recipe | Does |
 |--------|------|
-| `just up` | Builds the image and starts the database, creating `.env` from `.env.example` if missing |
+| `just up` | Rebuilds the image and starts the database, waiting until its healthcheck (`pg_isready` over TCP on `127.0.0.1`) passes; creates `.env` from `.env.example` if missing |
 | `just down` | Stops it, keeping the data |
 | `just reset` | Deletes the volume and starts again from scratch |
 | `just psql [role]` | `psql` inside the container, as `myjcard_app` by default |
