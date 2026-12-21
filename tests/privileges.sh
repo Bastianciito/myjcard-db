@@ -16,9 +16,21 @@ server_cidr_inject="$run_id-cidr-inject"
 server_cidr_bad_ip="$run_id-cidr-bad-ip"
 server_samehost="$run_id-samehost"
 server_ipv6="$run_id-ipv6"
+server_cidr_leading_zero="$run_id-cidr-leading-zero"
+server_ipv6_colon="$run_id-ipv6-colon"
+server_ipv6_nine_groups="$run_id-ipv6-nine-groups"
+server_hold="$run_id-hold"
+half_seed="$run_id-half-seed"
+server_half="$run_id-half"
+half_volume="$run_id-half"
 client="$run_id-client"
 secrets_dir="$(mktemp -d)"
 compose_dir="$(mktemp -d)"
+hold_dir="$(mktemp -d)"
+data_dir=/var/lib/postgresql/18/docker
+marker="$data_dir/myjcard-initdb-complete"
+healthcheck_args=(pg_isready -h 127.0.0.1 -U myjcard_app -d myjcard)
+healthcheck="${healthcheck_args[*]}"
 socket=/var/run/postgresql
 passed=0
 failed=0
@@ -26,9 +38,12 @@ failed=0
 cleanup() {
   docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" \
     "$server_admin" "$server_cidr_all" "$server_cidr_inject" "$server_cidr_bad_ip" \
-    "$server_samehost" "$server_ipv6" "$client" >/dev/null 2>&1 || true
+    "$server_samehost" "$server_ipv6" "$server_cidr_leading_zero" "$server_ipv6_colon" \
+    "$server_ipv6_nine_groups" "$server_hold" "$half_seed" "$server_half" \
+    "$client" >/dev/null 2>&1 || true
+  docker volume rm "$half_volume" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
-  rm -rf "$secrets_dir" "$compose_dir"
+  rm -rf "$secrets_dir" "$compose_dir" "$hold_dir"
 }
 trap cleanup EXIT
 
@@ -138,6 +153,132 @@ init_aborts() {
   fi
   if ! grep -Eq "$pattern" <<<"$(docker logs "$container" 2>&1)"; then
     printf 'logs lack %s' "$pattern"
+    return 1
+  fi
+}
+
+aborts_before_initdb() {
+  init_aborts "$1" "$2" || return 1
+  if docker cp "$1:$data_dir/PG_VERSION" - >/dev/null 2>&1; then
+    printf 'initdb ran before the input was rejected'
+    return 1
+  fi
+}
+
+stays_down_after_restart() {
+  local container="$1" pattern="$2" code count
+  docker start "$container" >/dev/null 2>&1 || true
+  code="$(exit_code_after_stop "$container")" || { printf '%s' "$code"; return 1; }
+  if [ "$code" = 0 ]; then
+    printf 'restart exited 0'
+    return 1
+  fi
+  count="$(grep -Ec "$pattern" <<<"$(docker logs "$container" 2>&1)" || true)"
+  if [ "$count" -lt 2 ]; then
+    printf 'restart did not fail with %s' "$pattern"
+    return 1
+  fi
+  if grep -q 'database system is ready to accept connections' <<<"$(docker logs "$container" 2>&1)"; then
+    printf 'server accepted connections'
+    return 1
+  fi
+  if docker exec "$client" pg_isready -q -h "$container" -d myjcard >/dev/null 2>&1; then
+    printf 'server is serving'
+    return 1
+  fi
+}
+
+half_volume_has_permissive_cluster() {
+  docker run --rm -v "$half_volume:/var/lib/postgresql" --entrypoint bash "$image" -c '
+    test -s "$1/PG_VERSION" || { echo "no PG_VERSION"; exit 1; }
+    test ! -e "$2" || { echo "marker present"; exit 1; }
+    grep -q "^host all all all scram-sha-256" "$1/pg_hba.conf" || { echo "no permissive rule"; exit 1; }' \
+    _ "$data_dir" "$marker" 2>&1
+}
+
+marker_written() {
+  docker exec "$server" test -f "$marker" 2>&1
+}
+
+restart_serves() {
+  docker restart "$server" >/dev/null || return 1
+  wait_ready "$server" 2>&1 || return 1
+  as_role myjcard_app "SELECT current_user"
+}
+
+hold_reached() {
+  local attempt
+  for attempt in $(seq 1 120); do
+    if grep -q 'running /docker-entrypoint-initdb.d/03z-hold.sh' <<<"$(docker logs "$server_hold" 2>&1)"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  printf 'initdb never reached the hold script'
+  return 1
+}
+
+healthcheck_fails_during_initdb() {
+  hold_reached || return 1
+  if ! docker exec "$server_hold" pg_isready -q -h "$socket"; then
+    printf 'temporary initdb server is not running'
+    return 1
+  fi
+  if docker exec "$server_hold" "${healthcheck_args[@]}" >/dev/null 2>&1; then
+    printf 'healthcheck passed while initdb was running'
+    return 1
+  fi
+}
+
+healthcheck_passes_after_initdb() {
+  local attempt
+  docker exec "$server_hold" touch /tmp/myjcard-release-init
+  for attempt in $(seq 1 120); do
+    if docker exec "$server_hold" "${healthcheck_args[@]}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  printf 'healthcheck never passed'
+  return 1
+}
+
+healthcheck_leaves_no_rejection_in_log() {
+  local probe logs
+  for probe in 1 2 3; do
+    docker exec "$server_hold" "${healthcheck_args[@]}" >/dev/null 2>&1 || { printf 'probe %s failed' "$probe"; return 1; }
+  done
+  logs="$(docker logs "$server_hold" 2>&1)"
+  if grep -qF 'pg_hba.conf rejects connection' <<<"$logs"; then
+    printf 'healthcheck left a rejection in the log'
+    return 1
+  fi
+  if grep -q 'FATAL' <<<"$logs"; then
+    printf 'healthcheck left a FATAL line: %s' "$(grep 'FATAL' <<<"$logs" | head -1)"
+    return 1
+  fi
+}
+
+constraint_errors_hide_values() {
+  local value output logs
+  value="wp002-constraint-$(random_secret)"
+  output="$(as_role myjcard_owner "CREATE TABLE app.wp002_constraints (
+    email text UNIQUE, n integer NOT NULL CHECK (n > 0))")" || { printf '%s' "$output"; return 1; }
+  output="$(as_role myjcard_app "INSERT INTO app.wp002_constraints (email, n) VALUES (\$1, 1) \\bind $value \\g")" ||
+    { printf '%s' "$output"; return 1; }
+  output="$(as_role myjcard_app "INSERT INTO app.wp002_constraints (email, n) VALUES (\$1, 1) \\bind $value \\g")" &&
+    { printf 'duplicate accepted'; return 1; }
+  output="$(as_role myjcard_app "INSERT INTO app.wp002_constraints (email, n) VALUES (\$1, \$2) \\bind $value-check -1 \\g")" &&
+    { printf 'check violation accepted'; return 1; }
+  output="$(as_role myjcard_app "INSERT INTO app.wp002_constraints (email, n) VALUES (\$1, NULL) \\bind $value-null \\g")" &&
+    { printf 'null accepted'; return 1; }
+  logs="$(docker logs "$server" 2>&1)"
+  local expected
+  for expected in 'violates unique constraint' 'violates check constraint' 'violates not-null constraint'; do
+    grep -qF "$expected" <<<"$logs" || { printf 'error not logged: %s' "$expected"; return 1; }
+  done
+  if grep -qF "$value" <<<"$logs"; then
+    printf 'bound value found in server log: %s' "$(grep -F "$value" <<<"$logs" | head -1)"
     return 1
   fi
 }
@@ -284,6 +425,25 @@ start_with_dummy_passwords "$server_cidr_inject" -e "PG_ALLOWED_CIDR=10.0.0.0/8 
 start_with_dummy_passwords "$server_cidr_bad_ip" -e PG_ALLOWED_CIDR=999.0.0.0/8
 start_with_dummy_passwords "$server_samehost" -e PG_ALLOWED_CIDR=samehost
 start_with_dummy_passwords "$server_ipv6" -e PG_ALLOWED_CIDR=fd00:db8::/64
+start_with_dummy_passwords "$server_cidr_leading_zero" -e PG_ALLOWED_CIDR=010.0.0.0/8
+start_with_dummy_passwords "$server_ipv6_colon" -e PG_ALLOWED_CIDR=:/1
+start_with_dummy_passwords "$server_ipv6_nine_groups" -e PG_ALLOWED_CIDR=1:2:3:4:5:6:7:8:9/64
+
+printf '%s\n' '#!/usr/bin/env bash' 'until [ -e /tmp/myjcard-release-init ]; do sleep 0.1; done' \
+  >"$hold_dir/03z-hold.sh"
+chmod 0755 "$hold_dir" "$hold_dir/03z-hold.sh"
+docker create --name "$server_hold" --network "$network" \
+  -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
+  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
+docker cp -q "$hold_dir/03z-hold.sh" "$server_hold:/docker-entrypoint-initdb.d/03z-hold.sh"
+docker start "$server_hold" >/dev/null
+
+docker volume create "$half_volume" >/dev/null
+docker run -d --name "$half_seed" --network "$network" -v "$half_volume:/var/lib/postgresql" \
+  --entrypoint docker-entrypoint.sh \
+  -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
+  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e PG_ALLOWED_CIDR=0.0.0.0/0 \
+  "$image" postgres -c config_file=/etc/postgresql/postgresql.conf >/dev/null
 
 docker run -d --name "$server_both" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_OWNER_PASSWORD_FILE=/etc/hostname \
@@ -291,6 +451,9 @@ docker run -d --name "$server_both" --network "$network" \
 
 wait_ready "$server"
 wait_ready "$server_files"
+expect_ok ac4_healthcheck_fails_while_initdb_runs healthcheck_fails_during_initdb
+expect_ok ac4_healthcheck_passes_after_initdb healthcheck_passes_after_initdb
+expect_ok ac4_healthcheck_leaves_no_rejection_in_log healthcheck_leaves_no_rejection_in_log
 wait_ready "$server_samehost"
 wait_ready "$server_ipv6"
 
@@ -326,6 +489,11 @@ expect_value ac2_only_backup_is_member_of_pg_read_all_data "myjcard_backup>pg_re
     FROM pg_auth_members WHERE member::regrole::text LIKE 'myjcard%'"
 expect_value ac2_database_myjcard_exists_owned_by_postgres postgres \
   as_superuser "SELECT datdba::regrole FROM pg_database WHERE datname = 'myjcard'"
+expect_value ac2_database_myjcard_acl_is_exact \
+  "myjcard_app=c/postgres,myjcard_backup=c/postgres,myjcard_owner=c/postgres,myjcard_ro=c/postgres,postgres=CTc/postgres" \
+  as_superuser "SELECT array_to_string(ARRAY(SELECT item::text FROM unnest(datacl) AS acl (item)
+    ORDER BY 1), ',') FROM pg_database WHERE datname = 'myjcard'"
+expect_ok ac2_initdb_writes_completion_marker marker_written
 expect_value ac2_only_myjcard_roles_can_connect "t,t,t,t,f,f" \
   as_superuser "SELECT concat_ws(',', has_database_privilege('myjcard_owner', 'myjcard', 'CONNECT'),
     has_database_privilege('myjcard_app', 'myjcard', 'CONNECT'),
@@ -353,8 +521,19 @@ for role in $roles; do
   expect_value "ac2_${role}_password_read_from_file" "$role" \
     run_sql "$server_files" "$socket" "$role" "$(password_of "$role")" "SELECT current_user"
 done
-expect_ok ac2_missing_password_aborts_init init_aborts "$server_missing" MYJCARD_RO_PASSWORD
-expect_ok ac2_password_and_file_together_abort_init init_aborts "$server_both" "mutually exclusive"
+expect_ok ac2_missing_password_aborts_before_initdb aborts_before_initdb "$server_missing" MYJCARD_RO_PASSWORD
+expect_ok ac2_missing_password_stays_down_after_restart \
+  stays_down_after_restart "$server_missing" MYJCARD_RO_PASSWORD
+expect_ok ac2_password_and_file_together_abort_before_initdb \
+  aborts_before_initdb "$server_both" "mutually exclusive"
+expect_ok ac2_password_and_file_together_stay_down_after_restart \
+  stays_down_after_restart "$server_both" "mutually exclusive"
+expect_ok ac2_bypassed_validation_leaves_half_initialised_volume init_aborts "$half_seed" PG_ALLOWED_CIDR
+expect_ok ac2_half_initialised_volume_precondition half_volume_has_permissive_cluster
+start_with_dummy_passwords "$server_half" -v "$half_volume:/var/lib/postgresql"
+expect_ok ac2_half_initialised_volume_refused init_aborts "$server_half" "not fully initialised"
+expect_ok ac2_half_initialised_volume_stays_down_after_restart \
+  stays_down_after_restart "$server_half" "not fully initialised"
 
 expect_value ac3_pg_hba_scram_only_with_default_samenet \
   "local all postgres  scram-sha-256|local myjcard all  scram-sha-256|host all postgres all reject|host myjcard all samenet scram-sha-256" \
@@ -374,10 +553,20 @@ expect_error ac3_superuser_rejected_over_network "pg_hba.conf rejects connection
   run_sql "$client" "$server" postgres "$pw_postgres" "SELECT 1"
 expect_error ac3_local_socket_requires_password "no password supplied|password authentication failed" \
   run_sql "$server" "$socket" postgres "" "SELECT 1"
-expect_ok ac3_open_cidr_aborts_init init_aborts "$server_open" PG_ALLOWED_CIDR
-expect_ok ac3_keyword_all_cidr_aborts_init init_aborts "$server_cidr_all" PG_ALLOWED_CIDR
-expect_ok ac3_cidr_with_extra_tokens_aborts_init init_aborts "$server_cidr_inject" PG_ALLOWED_CIDR
-expect_ok ac3_invalid_ip_cidr_aborts_init init_aborts "$server_cidr_bad_ip" PG_ALLOWED_CIDR
+expect_ok ac3_open_cidr_aborts_before_initdb aborts_before_initdb "$server_open" PG_ALLOWED_CIDR
+expect_ok ac3_open_cidr_stays_down_after_restart stays_down_after_restart "$server_open" PG_ALLOWED_CIDR
+expect_ok ac3_keyword_all_cidr_aborts_before_initdb aborts_before_initdb "$server_cidr_all" PG_ALLOWED_CIDR
+expect_ok ac3_keyword_all_cidr_stays_down_after_restart stays_down_after_restart "$server_cidr_all" PG_ALLOWED_CIDR
+expect_ok ac3_cidr_with_extra_tokens_aborts_before_initdb aborts_before_initdb "$server_cidr_inject" PG_ALLOWED_CIDR
+expect_ok ac3_cidr_with_extra_tokens_stays_down_after_restart stays_down_after_restart "$server_cidr_inject" PG_ALLOWED_CIDR
+expect_ok ac3_invalid_ip_cidr_aborts_before_initdb aborts_before_initdb "$server_cidr_bad_ip" PG_ALLOWED_CIDR
+expect_ok ac3_invalid_ip_cidr_stays_down_after_restart stays_down_after_restart "$server_cidr_bad_ip" PG_ALLOWED_CIDR
+expect_ok ac3_leading_zero_octet_cidr_aborts_before_initdb aborts_before_initdb "$server_cidr_leading_zero" PG_ALLOWED_CIDR
+expect_ok ac3_leading_zero_octet_cidr_stays_down_after_restart stays_down_after_restart "$server_cidr_leading_zero" PG_ALLOWED_CIDR
+expect_ok ac3_ipv6_single_colon_cidr_aborts_before_initdb aborts_before_initdb "$server_ipv6_colon" PG_ALLOWED_CIDR
+expect_ok ac3_ipv6_single_colon_cidr_stays_down_after_restart stays_down_after_restart "$server_ipv6_colon" PG_ALLOWED_CIDR
+expect_ok ac3_ipv6_nine_groups_cidr_aborts_before_initdb aborts_before_initdb "$server_ipv6_nine_groups" PG_ALLOWED_CIDR
+expect_ok ac3_ipv6_nine_groups_cidr_stays_down_after_restart stays_down_after_restart "$server_ipv6_nine_groups" PG_ALLOWED_CIDR
 expect_value ac3_samehost_cidr_accepted "host all postgres all  reject|host myjcard all samehost  scram-sha-256" \
   host_rules_of "$server_samehost"
 expect_error ac3_samehost_rejects_other_containers "no pg_hba.conf entry" \
@@ -385,7 +574,9 @@ expect_error ac3_samehost_rejects_other_containers "no pg_hba.conf entry" \
 expect_value ac3_ipv6_cidr_accepted \
   "host all postgres all  reject|host myjcard all fd00:db8:: ffff:ffff:ffff:ffff:: scram-sha-256" \
   host_rules_of "$server_ipv6"
-expect_ok ac3_non_postgres_superuser_aborts_init init_aborts "$server_admin" POSTGRES_USER
+expect_ok ac3_non_postgres_superuser_aborts_before_initdb aborts_before_initdb "$server_admin" POSTGRES_USER
+expect_ok ac3_non_postgres_superuser_stays_down_after_restart \
+  stays_down_after_restart "$server_admin" POSTGRES_USER
 for role in myjcard_owner myjcard_app myjcard_ro myjcard_backup; do
   for database in postgres template1; do
     expect_error "ac3_${role}_cannot_connect_to_${database}_over_tcp" "no pg_hba.conf entry" \
@@ -400,10 +591,8 @@ expect_ok ac4_compose_dev_config_is_valid compose_contains '"name": "myjcard-dev
 expect_ok ac4_compose_mounts_named_volume_at_var_lib_postgresql \
   compose_contains '"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql"'
 expect_ok ac4_compose_healthcheck_uses_tcp_loopback \
-  compose_contains '"test": [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d myjcard" ]'
+  compose_contains "\"test\": [ \"CMD-SHELL\", \"$healthcheck\" ]"
 expect_ok ac4_compose_publishes_only_on_loopback compose_contains '"host_ip": "127.0.0.1"'
-expect_ok ac4_healthcheck_command_reports_ready \
-  docker exec "$server" pg_isready -h 127.0.0.1 -U postgres -d myjcard
 
 expect_ok ac6_owner_can_create_table_in_app as_role myjcard_owner \
   "CREATE TABLE app.wp002_probe (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text NOT NULL)"
@@ -461,8 +650,14 @@ expect_error backup_cannot_create_in_app "permission denied for schema app" \
 
 expect_ok secrets_absent_from_server_logs no_secret_in_logs
 expect_ok secrets_slow_statement_bind_parameters_not_logged slow_bind_parameter_not_logged
+expect_ok secrets_constraint_errors_do_not_log_bound_values constraint_errors_hide_values
+expect_value secrets_log_settings_hide_values "terse,0,0" \
+  as_superuser "SELECT concat_ws(',', current_setting('log_error_verbosity'),
+    current_setting('log_parameter_max_length'), current_setting('log_parameter_max_length_on_error'))"
 expect_value secrets_absent_from_pg_stat_statements 0 \
   as_superuser "SELECT count(*) FROM pg_stat_statements WHERE query ~* '(create|alter) +role'"
+
+expect_ok ac2_initialised_volume_restarts_and_serves restart_serves
 
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
