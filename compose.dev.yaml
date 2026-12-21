@@ -10,7 +10,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d myjcard"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d myjcard"]
       interval: 5s
       retries: 10
 volumes:
