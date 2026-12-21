@@ -10,16 +10,25 @@ server_files="$run_id-files"
 server_missing="$run_id-missing"
 server_open="$run_id-open"
 server_both="$run_id-both"
+server_admin="$run_id-admin"
+server_cidr_all="$run_id-cidr-all"
+server_cidr_inject="$run_id-cidr-inject"
+server_cidr_bad_ip="$run_id-cidr-bad-ip"
+server_samehost="$run_id-samehost"
+server_ipv6="$run_id-ipv6"
 client="$run_id-client"
 secrets_dir="$(mktemp -d)"
+compose_dir="$(mktemp -d)"
 socket=/var/run/postgresql
 passed=0
 failed=0
 
 cleanup() {
-  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" "$client" >/dev/null 2>&1 || true
+  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" \
+    "$server_admin" "$server_cidr_all" "$server_cidr_inject" "$server_cidr_bad_ip" \
+    "$server_samehost" "$server_ipv6" "$client" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
-  rm -rf "$secrets_dir"
+  rm -rf "$secrets_dir" "$compose_dir"
 }
 trap cleanup EXIT
 
@@ -50,9 +59,9 @@ fail() {
 }
 
 run_sql() {
-  local container="$1" host="$2" role="$3" password="$4" sql="$5"
+  local container="$1" host="$2" role="$3" password="$4" sql="$5" database="${6:-myjcard}"
   PGPASSWORD="$password" docker exec -i -e PGPASSWORD "$container" \
-    psql -X -q -w -v ON_ERROR_STOP=1 -tA -h "$host" -U "$role" -d myjcard <<<"$sql" 2>&1
+    psql -X -q -w -v ON_ERROR_STOP=1 -tA -h "$host" -U "$role" -d "$database" <<<"$sql" 2>&1
 }
 
 as_role() {
@@ -144,6 +153,50 @@ no_secret_in_logs() {
   done
 }
 
+start_with_dummy_passwords() {
+  local name="$1"
+  shift
+  docker run -d --name "$name" --network "$network" \
+    -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
+    -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$@" "$image" >/dev/null
+}
+
+host_rules_of() {
+  run_sql "$1" "$socket" postgres x "SELECT string_agg(format('%s %s %s %s %s %s', type,
+    array_to_string(database, ','), array_to_string(user_name, ','), address, netmask, auth_method),
+    '|' ORDER BY rule_number) FROM pg_hba_file_rules WHERE type = 'host'"
+}
+
+slow_bind_parameter_not_logged() {
+  local marker output
+  marker="wp002-bind-$(random_secret)"
+  output="$(as_role myjcard_app "SELECT length(\$1::text) FROM pg_sleep(0.3) \\bind $marker \\g")" || {
+    printf '%s' "$output"
+    return 1
+  }
+  local logs
+  logs="$(docker logs "$server" 2>&1)"
+  if ! grep -qF 'FROM pg_sleep(0.3)' <<<"$logs"; then
+    printf 'slow statement was not logged'
+    return 1
+  fi
+  if grep -qF "$marker" <<<"$logs"; then
+    printf 'bind parameter value found in server log'
+    return 1
+  fi
+}
+
+compose_config() {
+  cp "$repo_root/compose.dev.yaml" "$compose_dir/compose.dev.yaml"
+  cp "$repo_root/.env.example" "$compose_dir/.env"
+  ln -s "$repo_root/image" "$compose_dir/image"
+  docker compose -f "$compose_dir/compose.dev.yaml" config --format json 2>&1 | tr -s ' \n' ' '
+}
+
+compose_contains() {
+  grep -qF "$1" <<<"$compose_rendered" || { printf 'compose config lacks: %s' "$1"; return 1; }
+}
+
 mount_destinations() {
   docker inspect -f '{{range .Mounts}}{{.Destination}}{{end}}' "$server"
 }
@@ -224,9 +277,13 @@ docker run -d --name "$server_missing" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
   -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
 
-docker run -d --name "$server_open" --network "$network" \
-  -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
-  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e PG_ALLOWED_CIDR=0.0.0.0/0 "$image" >/dev/null
+start_with_dummy_passwords "$server_open" -e PG_ALLOWED_CIDR=0.0.0.0/0
+start_with_dummy_passwords "$server_admin" -e POSTGRES_USER=admin
+start_with_dummy_passwords "$server_cidr_all" -e PG_ALLOWED_CIDR=all
+start_with_dummy_passwords "$server_cidr_inject" -e "PG_ALLOWED_CIDR=10.0.0.0/8 trust"
+start_with_dummy_passwords "$server_cidr_bad_ip" -e PG_ALLOWED_CIDR=999.0.0.0/8
+start_with_dummy_passwords "$server_samehost" -e PG_ALLOWED_CIDR=samehost
+start_with_dummy_passwords "$server_ipv6" -e PG_ALLOWED_CIDR=fd00:db8::/64
 
 docker run -d --name "$server_both" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_OWNER_PASSWORD_FILE=/etc/hostname \
@@ -234,6 +291,8 @@ docker run -d --name "$server_both" --network "$network" \
 
 wait_ready "$server"
 wait_ready "$server_files"
+wait_ready "$server_samehost"
+wait_ready "$server_ipv6"
 
 expect_ok ac1_dockerfile_from_official_postgres_18_by_digest from_is_pinned
 expect_value ac1_server_major_version_is_18 18 \
@@ -298,11 +357,11 @@ expect_ok ac2_missing_password_aborts_init init_aborts "$server_missing" MYJCARD
 expect_ok ac2_password_and_file_together_abort_init init_aborts "$server_both" "mutually exclusive"
 
 expect_value ac3_pg_hba_scram_only_with_default_samenet \
-  "local all all  scram-sha-256|host all postgres all reject|host all all samenet scram-sha-256" \
+  "local all postgres  scram-sha-256|local myjcard all  scram-sha-256|host all postgres all reject|host myjcard all samenet scram-sha-256" \
   as_superuser "SELECT string_agg(format('%s %s %s %s %s', type, array_to_string(database, ','),
     array_to_string(user_name, ','), coalesce(address, ''), auth_method), '|' ORDER BY rule_number)
     FROM pg_hba_file_rules"
-expect_value ac3_pg_hba_uses_pg_allowed_cidr "host all all 192.0.2.0 255.255.255.0 scram-sha-256" \
+expect_value ac3_pg_hba_uses_pg_allowed_cidr "host myjcard all 192.0.2.0 255.255.255.0 scram-sha-256" \
   run_sql "$server_files" "$socket" postgres "$pw_postgres" "SELECT format('%s %s %s %s %s %s',
     type, array_to_string(database, ','), array_to_string(user_name, ','), address, netmask,
     auth_method) FROM pg_hba_file_rules WHERE auth_method = 'scram-sha-256' AND type = 'host'"
@@ -316,6 +375,35 @@ expect_error ac3_superuser_rejected_over_network "pg_hba.conf rejects connection
 expect_error ac3_local_socket_requires_password "no password supplied|password authentication failed" \
   run_sql "$server" "$socket" postgres "" "SELECT 1"
 expect_ok ac3_open_cidr_aborts_init init_aborts "$server_open" PG_ALLOWED_CIDR
+expect_ok ac3_keyword_all_cidr_aborts_init init_aborts "$server_cidr_all" PG_ALLOWED_CIDR
+expect_ok ac3_cidr_with_extra_tokens_aborts_init init_aborts "$server_cidr_inject" PG_ALLOWED_CIDR
+expect_ok ac3_invalid_ip_cidr_aborts_init init_aborts "$server_cidr_bad_ip" PG_ALLOWED_CIDR
+expect_value ac3_samehost_cidr_accepted "host all postgres all  reject|host myjcard all samehost  scram-sha-256" \
+  host_rules_of "$server_samehost"
+expect_error ac3_samehost_rejects_other_containers "no pg_hba.conf entry" \
+  run_sql "$client" "$server_samehost" myjcard_app x "SELECT 1"
+expect_value ac3_ipv6_cidr_accepted \
+  "host all postgres all  reject|host myjcard all fd00:db8:: ffff:ffff:ffff:ffff:: scram-sha-256" \
+  host_rules_of "$server_ipv6"
+expect_ok ac3_non_postgres_superuser_aborts_init init_aborts "$server_admin" POSTGRES_USER
+for role in myjcard_owner myjcard_app myjcard_ro myjcard_backup; do
+  for database in postgres template1; do
+    expect_error "ac3_${role}_cannot_connect_to_${database}_over_tcp" "no pg_hba.conf entry" \
+      run_sql "$client" "$server" "$role" "$(password_of "$role")" "SELECT 1" "$database"
+    expect_error "ac3_${role}_cannot_connect_to_${database}_over_socket" "no pg_hba.conf entry" \
+      run_sql "$server" "$socket" "$role" "$(password_of "$role")" "SELECT 1" "$database"
+  done
+done
+
+compose_rendered="$(compose_config)" || true
+expect_ok ac4_compose_dev_config_is_valid compose_contains '"name": "myjcard-dev"'
+expect_ok ac4_compose_mounts_named_volume_at_var_lib_postgresql \
+  compose_contains '"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql"'
+expect_ok ac4_compose_healthcheck_uses_tcp_loopback \
+  compose_contains '"test": [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d myjcard" ]'
+expect_ok ac4_compose_publishes_only_on_loopback compose_contains '"host_ip": "127.0.0.1"'
+expect_ok ac4_healthcheck_command_reports_ready \
+  docker exec "$server" pg_isready -h 127.0.0.1 -U postgres -d myjcard
 
 expect_ok ac6_owner_can_create_table_in_app as_role myjcard_owner \
   "CREATE TABLE app.wp002_probe (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text NOT NULL)"
@@ -372,6 +460,7 @@ expect_error backup_cannot_create_in_app "permission denied for schema app" \
   as_role myjcard_backup "CREATE TABLE app.wp002_backup (id int)"
 
 expect_ok secrets_absent_from_server_logs no_secret_in_logs
+expect_ok secrets_slow_statement_bind_parameters_not_logged slow_bind_parameter_not_logged
 expect_value secrets_absent_from_pg_stat_statements 0 \
   as_superuser "SELECT count(*) FROM pg_stat_statements WHERE query ~* '(create|alter) +role'"
 
