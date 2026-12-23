@@ -38,4 +38,5 @@ GRANT pg_read_all_data TO myjcard_backup;
 SET pg_stat_statements.track_utility = off;
 ALTER ROLE myjcard_metrics CONNECTION LIMIT 5;
 ALTER ROLE myjcard_metrics SET statement_timeout = '5s';
+ALTER ROLE myjcard_metrics SET temp_file_limit = '64MB';
 SQL
