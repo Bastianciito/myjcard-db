@@ -24,6 +24,43 @@ half_seed="$run_id-half-seed"
 server_half="$run_id-half"
 half_volume="$run_id-half"
 client="$run_id-client"
+metrics_network="$run_id-metrics"
+server_metrics="$run_id-metrics"
+client_metrics="$run_id-metrics-client"
+server_missing_metrics="$run_id-missing-metrics"
+metrics_cidr_cases=(
+  "keyword-samenet=samenet"
+  "keyword-samehost=samehost"
+  "keyword-all=all"
+  "open-ipv4=0.0.0.0/0"
+  "open-ipv6=::/0"
+  "extra-tokens=10.0.0.0/8 trust"
+  "extra-line=10.0.0.0/8"$'\n'"host all all all trust"
+  "address-without-prefix=10.0.0.1"
+  "invalid-ip=999.0.0.0/8"
+  "leading-zero-octet=010.0.0.0/8"
+  "ipv6-single-colon=:/1"
+  "ipv6-nine-groups=1:2:3:4:5:6:7:8:9/64"
+)
+origin_conflict_cases=(
+  "default-samenet=;192.0.2.0/24"
+  "explicit-samenet=samenet;192.0.2.0/24"
+  "samehost=samehost;192.0.2.0/24"
+  "same-ipv4=10.77.0.0/16;10.77.0.0/16"
+  "same-ipv6=fd00:db8::/64;fd00:db8:0:0::/64"
+)
+large_object_writes=(
+  "lo_creat(-1)"
+  "lo_create(0)"
+  "lo_from_bytea(0, 'x')"
+  "lo_put(1, 0, 'x')"
+  "lowrite(0, 'x')"
+  "lo_truncate(0, 0)"
+  "lo_truncate64(0, 0)"
+  "lo_import('/etc/hostname')"
+  "lo_import('/etc/hostname', 1)"
+)
+server_upgrade="$run_id-upgrade"
 secrets_dir="$(mktemp -d)"
 compose_dir="$(mktemp -d)"
 hold_dir="$(mktemp -d)"
@@ -36,13 +73,20 @@ passed=0
 failed=0
 
 cleanup() {
+  local metrics_case
+  for metrics_case in "${metrics_cidr_cases[@]}"; do
+    docker rm -fv "$run_id-metrics-${metrics_case%%=*}" >/dev/null 2>&1 || true
+  done
+  for metrics_case in "${origin_conflict_cases[@]}"; do
+    docker rm -fv "$run_id-origins-${metrics_case%%=*}" >/dev/null 2>&1 || true
+  done
   docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" \
     "$server_admin" "$server_cidr_all" "$server_cidr_inject" "$server_cidr_bad_ip" \
     "$server_samehost" "$server_ipv6" "$server_cidr_leading_zero" "$server_ipv6_colon" \
     "$server_ipv6_nine_groups" "$server_hold" "$half_seed" "$server_half" \
-    "$client" >/dev/null 2>&1 || true
+    "$client" "$server_metrics" "$client_metrics" "$server_missing_metrics" "$server_upgrade" >/dev/null 2>&1 || true
   docker volume rm "$half_volume" >/dev/null 2>&1 || true
-  docker network rm "$network" >/dev/null 2>&1 || true
+  docker network rm "$network" "$metrics_network" >/dev/null 2>&1 || true
   rm -rf "$secrets_dir" "$compose_dir" "$hold_dir"
 }
 trap cleanup EXIT
@@ -56,7 +100,8 @@ pw_myjcard_owner="$(random_secret)"
 pw_myjcard_app="$(random_secret)'\"\$;\\ x"
 pw_myjcard_ro="$(random_secret)"
 pw_myjcard_backup="$(random_secret)"
-roles="postgres myjcard_owner myjcard_app myjcard_ro myjcard_backup"
+pw_myjcard_metrics="$(random_secret)"
+roles="postgres myjcard_owner myjcard_app myjcard_ro myjcard_backup myjcard_metrics"
 
 password_of() {
   local var="pw_$1"
@@ -85,6 +130,18 @@ as_role() {
 
 as_superuser() {
   run_sql "$server" "$socket" postgres "$pw_postgres" "$1"
+}
+
+from_backend() {
+  run_sql "$client" "$server_metrics" "$1" "$(password_of "$1")" "$2"
+}
+
+from_metrics_subnet() {
+  run_sql "$client_metrics" "$server_metrics" "$1" "$(password_of "$1")" "$2" "${3:-myjcard}"
+}
+
+superuser_of_metrics_server() {
+  run_sql "$server_metrics" "$socket" postgres "$pw_postgres" "$1"
 }
 
 expect_ok() {
@@ -283,9 +340,139 @@ constraint_errors_hide_values() {
   fi
 }
 
+loopback_healthcheck_logs_no_rejection_with_explicit_cidr() {
+  local logs
+  docker exec "$server_files" "${healthcheck_args[@]}" >/dev/null 2>&1 || { printf 'healthcheck failed'; return 1; }
+  logs="$(docker logs "$server_files" 2>&1)"
+  if grep -q 'user=myjcard_app .*client=127\.0\.0\.1 .*FATAL' <<<"$logs"; then
+    printf 'healthcheck was refused by pg_hba'
+    return 1
+  fi
+}
+
+subnet_of() {
+  docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$1"
+}
+
+wait_for_value() {
+  local expected="$1" attempt output
+  shift
+  for attempt in $(seq 1 240); do
+    output="$("$@")" || true
+    [ "$output" = "$expected" ] && return 0
+    sleep 0.25
+  done
+  printf "expected '%s', got '%s' after %s attempts" "$expected" "$output" "$attempt"
+  return 1
+}
+
+open_idle_session() {
+  local container="$1" role="$2" sql="$3"
+  PGPASSWORD="$(password_of "$role")" docker exec -d -e PGPASSWORD "$container" bash -c '
+    { printf "%s;\n" "$3"; exec sleep infinity; } | psql -X -q -w -h "$1" -U "$2" -d myjcard' \
+    _ "$server_metrics" "$role" "$sql"
+}
+
+sessions_of() {
+  superuser_of_metrics_server "SELECT count(*) FROM pg_stat_activity WHERE usename = '$1'"
+}
+
+close_sessions_of() {
+  superuser_of_metrics_server "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+    WHERE usename = '$1'" >/dev/null || return 1
+  wait_for_value 0 sessions_of "$1"
+}
+
+metrics_role_cannot_see_sql_of_other_sessions() {
+  local sql_marker seen leaked
+  sql_marker="wp006-activity-$(random_secret)"
+  close_sessions_of myjcard_app || return 1
+  open_idle_session "$client" myjcard_app "SELECT '$sql_marker'"
+  wait_for_value 1 superuser_of_metrics_server "SELECT count(*) FROM pg_stat_activity
+    WHERE usename = 'myjcard_app' AND query LIKE '%$sql_marker%'" || return 1
+  seen="$(from_metrics_subnet myjcard_metrics "SELECT query FROM pg_stat_activity
+    WHERE usename = 'myjcard_app'")" || true
+  leaked="$(from_metrics_subnet myjcard_metrics "SELECT count(*) FROM pg_stat_activity
+    WHERE pid <> pg_backend_pid() AND query LIKE '%$sql_marker%'")" || true
+  if [ "$seen" != '<insufficient privilege>' ] || [ "$leaked" != 0 ]; then
+    printf "query column: '%s', sessions showing the statement: '%s'" "$seen" "$leaked"
+    return 1
+  fi
+  close_sessions_of myjcard_app
+}
+
+metrics_role_connection_limit_applies() {
+  local limit="$1" index output
+  close_sessions_of myjcard_metrics || return 1
+  for index in $(seq 1 "$limit"); do
+    open_idle_session "$client_metrics" myjcard_metrics "SELECT $index"
+  done
+  wait_for_value "$limit" sessions_of myjcard_metrics || return 1
+  if output="$(from_metrics_subnet myjcard_metrics "SELECT 1")"; then
+    printf 'connection %s was accepted' "$((limit + 1))"
+    return 1
+  fi
+  if ! grep -q 'too many connections for role "myjcard_metrics"' <<<"$output"; then
+    printf '%s' "$output"
+    return 1
+  fi
+  close_sessions_of myjcard_metrics || return 1
+  output="$(from_metrics_subnet myjcard_metrics "SELECT 1")" || { printf '%s' "$output"; return 1; }
+}
+
+origins_verdict() {
+  docker exec -e PG_ALLOWED_CIDR="$1" -e PG_METRICS_CIDR="$2" "$client" bash -c '
+    source /usr/local/lib/myjcard/inputs.sh
+    if message="$(require_separate_origins 2>&1)"; then echo separate; else echo "$message"; fi'
+}
+
+origins_are_refused_either_way_round() {
+  local output
+  for output in "$(origins_verdict "$1" "$2")" "$(origins_verdict "$2" "$1")"; do
+    if ! grep -q '^error: PG_ALLOWED_CIDR and PG_METRICS_CIDR must not overlap' <<<"$output"; then
+      printf '%s' "$output"
+      return 1
+    fi
+  done
+}
+
+downgrade_to_volume_without_metrics_role() {
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "
+    REVOKE ALL ON DATABASE myjcard FROM myjcard_metrics;
+    REVOKE ALL ON FUNCTION pg_ls_waldir() FROM myjcard_metrics;
+    DROP ROLE myjcard_metrics;
+    GRANT EXECUTE ON FUNCTION lo_creat(int), lo_create(oid), lo_from_bytea(oid, bytea),
+      lo_put(oid, bigint, bytea), lowrite(int, bytea), lo_truncate(int, int),
+      lo_truncate64(int, bigint) TO PUBLIC" || return 1
+  docker exec "$server_upgrade" bash -c 'printf "%s\n" "local all postgres scram-sha-256" \
+    "local myjcard all scram-sha-256" "host all postgres all reject" \
+    "host myjcard all samenet scram-sha-256" >"$PGDATA/pg_hba.conf"'
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "SELECT pg_reload_conf()" >/dev/null || return 1
+  run_sql "$client" "$server_upgrade" myjcard_owner "$pw_myjcard_owner" \
+    "CREATE TABLE app.wp006_keep (id int); INSERT INTO app.wp006_keep VALUES (42)"
+}
+
+upgraded_server_rejects_metrics_role_over_tcp() {
+  local attempt output
+  for attempt in $(seq 1 40); do
+    output="$(run_sql "$client" "$server_upgrade" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1")" || true
+    grep -q 'pg_hba.conf rejects connection' <<<"$output" && return 0
+    sleep 0.25
+  done
+  printf '%s after %s attempts' "$output" "$attempt"
+  return 1
+}
+
+run_readme_upgrade() {
+  local script
+  script="$(awk "/<<'UPGRADE'\$/ {inside = 1; next} /^UPGRADE\$/ {inside = 0} inside" "$repo_root/README.md")"
+  [ -n "$script" ] || { printf 'README has no upgrade script'; return 1; }
+  docker exec -i "$server_upgrade" bash -euo pipefail <<<"$script" 2>&1
+}
+
 no_secret_in_logs() {
   local logs role
-  logs="$(docker logs "$server" 2>&1; docker logs "$server_files" 2>&1)"
+  logs="$(docker logs "$server" 2>&1; docker logs "$server_files" 2>&1; docker logs "$server_metrics" 2>&1)"
   for role in $roles; do
     if grep -qF "$(password_of "$role")" <<<"$logs"; then
       printf 'password of %s found in logs' "$role"
@@ -299,7 +486,7 @@ start_with_dummy_passwords() {
   shift
   docker run -d --name "$name" --network "$network" \
     -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
-    -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$@" "$image" >/dev/null
+    -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e MYJCARD_METRICS_PASSWORD=x "$@" "$image" >/dev/null
 }
 
 host_rules_of() {
@@ -372,6 +559,12 @@ SELECT md5(string_agg(item, '|' ORDER BY item)) FROM (
     rolcreatedb, rolcreaterole, rolreplication, rolbypassrls)
   FROM pg_roles WHERE rolname LIKE 'myjcard%'
   UNION ALL
+  SELECT format('limits %s %s %s', rolname, rolconnlimit, rolconfig)
+  FROM pg_roles WHERE rolname LIKE 'myjcard%'
+  UNION ALL
+  SELECT format('fn %s %s', oid::regprocedure, proacl) FROM pg_proc
+  WHERE proname = 'pg_ls_waldir' OR prosrc LIKE 'be\_lo%'
+  UNION ALL
   SELECT format('member %s %s', member::regrole, roleid::regrole) FROM pg_auth_members
   UNION ALL
   SELECT format('db %s %s %s', datname, datdba::regrole, datacl) FROM pg_database
@@ -395,9 +588,27 @@ POSTGRES_PASSWORD="$pw_postgres" \
   MYJCARD_APP_PASSWORD="$pw_myjcard_app" \
   MYJCARD_RO_PASSWORD="$pw_myjcard_ro" \
   MYJCARD_BACKUP_PASSWORD="$pw_myjcard_backup" \
+  MYJCARD_METRICS_PASSWORD="$pw_myjcard_metrics" \
   docker run -d --name "$server" --network "$network" \
   -e POSTGRES_PASSWORD -e MYJCARD_OWNER_PASSWORD -e MYJCARD_APP_PASSWORD \
-  -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD "$image" >/dev/null
+  -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD -e MYJCARD_METRICS_PASSWORD "$image" >/dev/null
+
+docker network create "$metrics_network" >/dev/null
+docker run -d --name "$client_metrics" --network "$metrics_network" --entrypoint sleep "$image" infinity >/dev/null
+backend_subnet="$(subnet_of "$network")"
+metrics_subnet="$(subnet_of "$metrics_network")"
+POSTGRES_PASSWORD="$pw_postgres" \
+  MYJCARD_OWNER_PASSWORD="$pw_myjcard_owner" \
+  MYJCARD_APP_PASSWORD="$pw_myjcard_app" \
+  MYJCARD_RO_PASSWORD="$pw_myjcard_ro" \
+  MYJCARD_BACKUP_PASSWORD="$pw_myjcard_backup" \
+  MYJCARD_METRICS_PASSWORD="$pw_myjcard_metrics" \
+  docker create --name "$server_metrics" --network "$network" \
+  -e POSTGRES_PASSWORD -e MYJCARD_OWNER_PASSWORD -e MYJCARD_APP_PASSWORD \
+  -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD -e MYJCARD_METRICS_PASSWORD \
+  -e PG_ALLOWED_CIDR="$backend_subnet" -e PG_METRICS_CIDR="$metrics_subnet" "$image" >/dev/null
+docker network connect "$metrics_network" "$server_metrics"
+docker start "$server_metrics" >/dev/null
 
 for role in $roles; do
   printf '%s\n' "$(password_of "$role")" >"$secrets_dir/$role"
@@ -410,13 +621,39 @@ docker create --name "$server_files" --network "$network" \
   -e MYJCARD_APP_PASSWORD_FILE=/tmp/secrets/myjcard_app \
   -e MYJCARD_RO_PASSWORD_FILE=/tmp/secrets/myjcard_ro \
   -e MYJCARD_BACKUP_PASSWORD_FILE=/tmp/secrets/myjcard_backup \
+  -e MYJCARD_METRICS_PASSWORD_FILE=/tmp/secrets/myjcard_metrics \
   -e PG_ALLOWED_CIDR=192.0.2.0/24 "$image" >/dev/null
 docker cp -q "$secrets_dir/." "$server_files:/tmp/secrets"
 docker start "$server_files" >/dev/null
 
 docker run -d --name "$server_missing" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
-  -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
+  -e MYJCARD_BACKUP_PASSWORD=x -e MYJCARD_METRICS_PASSWORD=x "$image" >/dev/null
+
+docker run -d --name "$server_missing_metrics" --network "$network" \
+  -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
+  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
+
+for metrics_case in "${metrics_cidr_cases[@]}"; do
+  start_with_dummy_passwords "$run_id-metrics-${metrics_case%%=*}" \
+    -e PG_ALLOWED_CIDR=192.0.2.0/24 -e "PG_METRICS_CIDR=${metrics_case#*=}"
+done
+
+for metrics_case in "${origin_conflict_cases[@]}"; do
+  origins="${metrics_case#*=}"
+  start_with_dummy_passwords "$run_id-origins-${metrics_case%%=*}" \
+    -e "PG_ALLOWED_CIDR=${origins%;*}" -e "PG_METRICS_CIDR=${origins#*;}"
+done
+
+POSTGRES_PASSWORD="$pw_postgres" \
+  MYJCARD_OWNER_PASSWORD="$pw_myjcard_owner" \
+  MYJCARD_APP_PASSWORD="$pw_myjcard_app" \
+  MYJCARD_RO_PASSWORD="$pw_myjcard_ro" \
+  MYJCARD_BACKUP_PASSWORD="$pw_myjcard_backup" \
+  MYJCARD_METRICS_PASSWORD="$pw_myjcard_metrics" \
+  docker run -d --name "$server_upgrade" --network "$network" \
+  -e POSTGRES_PASSWORD -e MYJCARD_OWNER_PASSWORD -e MYJCARD_APP_PASSWORD \
+  -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD -e MYJCARD_METRICS_PASSWORD "$image" >/dev/null
 
 start_with_dummy_passwords "$server_open" -e PG_ALLOWED_CIDR=0.0.0.0/0
 start_with_dummy_passwords "$server_admin" -e POSTGRES_USER=admin
@@ -424,7 +661,7 @@ start_with_dummy_passwords "$server_cidr_all" -e PG_ALLOWED_CIDR=all
 start_with_dummy_passwords "$server_cidr_inject" -e "PG_ALLOWED_CIDR=10.0.0.0/8 trust"
 start_with_dummy_passwords "$server_cidr_bad_ip" -e PG_ALLOWED_CIDR=999.0.0.0/8
 start_with_dummy_passwords "$server_samehost" -e PG_ALLOWED_CIDR=samehost
-start_with_dummy_passwords "$server_ipv6" -e PG_ALLOWED_CIDR=fd00:db8::/64
+start_with_dummy_passwords "$server_ipv6" -e PG_ALLOWED_CIDR=fd00:db8::/64 -e PG_METRICS_CIDR=fd00:db9::/64
 start_with_dummy_passwords "$server_cidr_leading_zero" -e PG_ALLOWED_CIDR=010.0.0.0/8
 start_with_dummy_passwords "$server_ipv6_colon" -e PG_ALLOWED_CIDR=:/1
 start_with_dummy_passwords "$server_ipv6_nine_groups" -e PG_ALLOWED_CIDR=1:2:3:4:5:6:7:8:9/64
@@ -434,7 +671,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'until [ -e /tmp/myjcard-release-init ]; do 
 chmod 0755 "$hold_dir" "$hold_dir/03z-hold.sh"
 docker create --name "$server_hold" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
-  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
+  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e MYJCARD_METRICS_PASSWORD=x "$image" >/dev/null
 docker cp -q "$hold_dir/03z-hold.sh" "$server_hold:/docker-entrypoint-initdb.d/03z-hold.sh"
 docker start "$server_hold" >/dev/null
 
@@ -442,15 +679,16 @@ docker volume create "$half_volume" >/dev/null
 docker run -d --name "$half_seed" --network "$network" -v "$half_volume:/var/lib/postgresql" \
   --entrypoint docker-entrypoint.sh \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_APP_PASSWORD=x \
-  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e PG_ALLOWED_CIDR=0.0.0.0/0 \
+  -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e MYJCARD_METRICS_PASSWORD=x -e PG_ALLOWED_CIDR=0.0.0.0/0 \
   "$image" postgres -c config_file=/etc/postgresql/postgresql.conf >/dev/null
 
 docker run -d --name "$server_both" --network "$network" \
   -e POSTGRES_PASSWORD=x -e MYJCARD_OWNER_PASSWORD=x -e MYJCARD_OWNER_PASSWORD_FILE=/etc/hostname \
-  -e MYJCARD_APP_PASSWORD=x -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x "$image" >/dev/null
+  -e MYJCARD_APP_PASSWORD=x -e MYJCARD_RO_PASSWORD=x -e MYJCARD_BACKUP_PASSWORD=x -e MYJCARD_METRICS_PASSWORD=x "$image" >/dev/null
 
 wait_ready "$server"
 wait_ready "$server_files"
+wait_ready "$server_metrics"
 expect_ok ac4_healthcheck_fails_while_initdb_runs healthcheck_fails_during_initdb
 expect_ok ac4_healthcheck_passes_after_initdb healthcheck_passes_after_initdb
 expect_ok ac4_healthcheck_leaves_no_rejection_in_log healthcheck_leaves_no_rejection_in_log
@@ -477,28 +715,29 @@ expect_ok ac2_initdb_scripts_rerun_without_error rerun_initdb_scripts
 expect_value ac2_initdb_scripts_are_idempotent "$fingerprint_before" as_superuser "$fingerprint_sql"
 
 expect_value ac2_roles_login_without_elevated_attributes \
-  "myjcard_app:100000,myjcard_backup:100000,myjcard_owner:100000,myjcard_ro:100000" \
+  "myjcard_app:100000,myjcard_backup:100000,myjcard_metrics:100000,myjcard_owner:100000,myjcard_ro:100000" \
   as_superuser "SELECT string_agg(format('%s:%s%s%s%s%s%s', rolname, rolcanlogin::int,
     rolsuper::int, rolcreatedb::int, rolcreaterole::int, rolreplication::int, rolbypassrls::int),
     ',' ORDER BY rolname) FROM pg_roles WHERE rolname LIKE 'myjcard%'"
-expect_value ac2_passwords_stored_as_scram 5 \
+expect_value ac2_passwords_stored_as_scram 6 \
   as_superuser "SELECT count(*) FROM pg_authid WHERE rolname IN ('postgres', 'myjcard_owner',
-    'myjcard_app', 'myjcard_ro', 'myjcard_backup') AND rolpassword LIKE 'SCRAM-SHA-256\$%'"
+    'myjcard_app', 'myjcard_ro', 'myjcard_backup', 'myjcard_metrics') AND rolpassword LIKE 'SCRAM-SHA-256\$%'"
 expect_value ac2_only_backup_is_member_of_pg_read_all_data "myjcard_backup>pg_read_all_data" \
   as_superuser "SELECT string_agg(format('%s>%s', member::regrole, roleid::regrole), ',')
     FROM pg_auth_members WHERE member::regrole::text LIKE 'myjcard%'"
 expect_value ac2_database_myjcard_exists_owned_by_postgres postgres \
   as_superuser "SELECT datdba::regrole FROM pg_database WHERE datname = 'myjcard'"
 expect_value ac2_database_myjcard_acl_is_exact \
-  "myjcard_app=c/postgres,myjcard_backup=c/postgres,myjcard_owner=c/postgres,myjcard_ro=c/postgres,postgres=CTc/postgres" \
+  "myjcard_app=c/postgres,myjcard_backup=c/postgres,myjcard_metrics=c/postgres,myjcard_owner=c/postgres,myjcard_ro=c/postgres,postgres=CTc/postgres" \
   as_superuser "SELECT array_to_string(ARRAY(SELECT item::text FROM unnest(datacl) AS acl (item)
     ORDER BY 1), ',') FROM pg_database WHERE datname = 'myjcard'"
 expect_ok ac2_initdb_writes_completion_marker marker_written
-expect_value ac2_only_myjcard_roles_can_connect "t,t,t,t,f,f" \
+expect_value ac2_only_myjcard_roles_can_connect "t,t,t,t,t,f,f" \
   as_superuser "SELECT concat_ws(',', has_database_privilege('myjcard_owner', 'myjcard', 'CONNECT'),
     has_database_privilege('myjcard_app', 'myjcard', 'CONNECT'),
     has_database_privilege('myjcard_ro', 'myjcard', 'CONNECT'),
     has_database_privilege('myjcard_backup', 'myjcard', 'CONNECT'),
+    has_database_privilege('myjcard_metrics', 'myjcard', 'CONNECT'),
     has_database_privilege('public', 'myjcard', 'CONNECT'),
     has_database_privilege('public', 'myjcard', 'TEMPORARY'))"
 expect_value ac2_schema_app_owned_by_myjcard_owner myjcard_owner \
@@ -510,10 +749,11 @@ expect_value ac2_default_privileges_of_17_3 "S:myjcard_app=rU/myjcard_owner,r:my
   as_superuser "SELECT string_agg(format('%s:%s', defaclobjtype, array_to_string(defaclacl, ' ')),
     ',' ORDER BY defaclobjtype) FROM pg_default_acl
     WHERE defaclrole = 'myjcard_owner'::regrole AND defaclnamespace = 'app'::regnamespace"
-expect_value ac2_schema_app_usage_for_app_and_ro_only "t,t,f,f" \
+expect_value ac2_schema_app_usage_for_app_and_ro_only "t,t,f,f,f" \
   as_superuser "SELECT concat_ws(',', has_schema_privilege('myjcard_app', 'app', 'USAGE'),
     has_schema_privilege('myjcard_ro', 'app', 'USAGE'),
     has_schema_privilege('myjcard_backup', 'app', 'CREATE'),
+    has_schema_privilege('myjcard_metrics', 'app', 'USAGE'),
     has_schema_privilege('public', 'app', 'USAGE'))"
 expect_value ac2_public_cannot_create_in_public_schema f \
   as_superuser "SELECT has_schema_privilege('public', 'public', 'CREATE')"
@@ -536,14 +776,14 @@ expect_ok ac2_half_initialised_volume_stays_down_after_restart \
   stays_down_after_restart "$server_half" "not fully initialised"
 
 expect_value ac3_pg_hba_scram_only_with_default_samenet \
-  "local all postgres  scram-sha-256|local myjcard all  scram-sha-256|host all postgres all reject|host myjcard all samenet scram-sha-256" \
+  "local all postgres  scram-sha-256|local myjcard all  scram-sha-256|host all postgres all reject|host all myjcard_metrics all reject|host myjcard myjcard_app 127.0.0.1 scram-sha-256|host myjcard myjcard_app ::1 scram-sha-256|host myjcard all samenet scram-sha-256" \
   as_superuser "SELECT string_agg(format('%s %s %s %s %s', type, array_to_string(database, ','),
     array_to_string(user_name, ','), coalesce(address, ''), auth_method), '|' ORDER BY rule_number)
     FROM pg_hba_file_rules"
 expect_value ac3_pg_hba_uses_pg_allowed_cidr "host myjcard all 192.0.2.0 255.255.255.0 scram-sha-256" \
   run_sql "$server_files" "$socket" postgres "$pw_postgres" "SELECT format('%s %s %s %s %s %s',
     type, array_to_string(database, ','), array_to_string(user_name, ','), address, netmask,
-    auth_method) FROM pg_hba_file_rules WHERE auth_method = 'scram-sha-256' AND type = 'host'"
+    auth_method) FROM pg_hba_file_rules WHERE type = 'host' AND user_name = '{all}'"
 expect_error ac3_client_outside_pg_allowed_cidr_rejected "no pg_hba.conf entry" \
   run_sql "$client" "$server_files" myjcard_app "$pw_myjcard_app" "SELECT 1"
 expect_value ac3_app_logs_in_over_network_with_scram myjcard_app as_role myjcard_app "SELECT current_user"
@@ -567,12 +807,12 @@ expect_ok ac3_ipv6_single_colon_cidr_aborts_before_initdb aborts_before_initdb "
 expect_ok ac3_ipv6_single_colon_cidr_stays_down_after_restart stays_down_after_restart "$server_ipv6_colon" PG_ALLOWED_CIDR
 expect_ok ac3_ipv6_nine_groups_cidr_aborts_before_initdb aborts_before_initdb "$server_ipv6_nine_groups" PG_ALLOWED_CIDR
 expect_ok ac3_ipv6_nine_groups_cidr_stays_down_after_restart stays_down_after_restart "$server_ipv6_nine_groups" PG_ALLOWED_CIDR
-expect_value ac3_samehost_cidr_accepted "host all postgres all  reject|host myjcard all samehost  scram-sha-256" \
+expect_value ac3_samehost_cidr_accepted "host all postgres all  reject|host all myjcard_metrics all  reject|host myjcard myjcard_app 127.0.0.1 255.255.255.255 scram-sha-256|host myjcard myjcard_app ::1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff scram-sha-256|host myjcard all samehost  scram-sha-256" \
   host_rules_of "$server_samehost"
 expect_error ac3_samehost_rejects_other_containers "no pg_hba.conf entry" \
   run_sql "$client" "$server_samehost" myjcard_app x "SELECT 1"
 expect_value ac3_ipv6_cidr_accepted \
-  "host all postgres all  reject|host myjcard all fd00:db8:: ffff:ffff:ffff:ffff:: scram-sha-256" \
+  "host all postgres all  reject|host myjcard myjcard_metrics fd00:db9:: ffff:ffff:ffff:ffff:: scram-sha-256|host all myjcard_metrics all  reject|host myjcard myjcard_app 127.0.0.1 255.255.255.255 scram-sha-256|host myjcard myjcard_app ::1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff scram-sha-256|host myjcard all fd00:db8:: ffff:ffff:ffff:ffff:: scram-sha-256" \
   host_rules_of "$server_ipv6"
 expect_ok ac3_non_postgres_superuser_aborts_before_initdb aborts_before_initdb "$server_admin" POSTGRES_USER
 expect_ok ac3_non_postgres_superuser_stays_down_after_restart \
@@ -586,12 +826,149 @@ for role in myjcard_owner myjcard_app myjcard_ro myjcard_backup; do
   done
 done
 
+for database in postgres template1; do
+  expect_error "wp006_metrics_cannot_connect_to_${database}_from_metrics_subnet" "pg_hba.conf rejects connection" \
+    from_metrics_subnet myjcard_metrics "SELECT 1" "$database"
+  expect_error "wp006_metrics_cannot_connect_to_${database}_over_socket" "no pg_hba.conf entry" \
+    run_sql "$server_metrics" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1" "$database"
+done
+
+expect_ok wp006_missing_metrics_password_aborts_before_initdb \
+  aborts_before_initdb "$server_missing_metrics" MYJCARD_METRICS_PASSWORD
+expect_ok wp006_missing_metrics_password_stays_down_after_restart \
+  stays_down_after_restart "$server_missing_metrics" MYJCARD_METRICS_PASSWORD
+for metrics_case in "${metrics_cidr_cases[@]}"; do
+  case_name="${metrics_case%%=*}"
+  expect_ok "wp006_metrics_cidr_${case_name//-/_}_aborts_before_initdb" \
+    aborts_before_initdb "$run_id-metrics-$case_name" "error: PG_METRICS_CIDR must"
+  expect_ok "wp006_metrics_cidr_${case_name//-/_}_stays_down_after_restart" \
+    stays_down_after_restart "$run_id-metrics-$case_name" "error: PG_METRICS_CIDR must"
+done
+
+for metrics_case in "${origin_conflict_cases[@]}"; do
+  case_name="${metrics_case%%=*}"
+  case "$case_name" in
+    *same-ip*) message="error: PG_ALLOWED_CIDR and PG_METRICS_CIDR must not overlap" ;;
+    *) message="error: PG_ALLOWED_CIDR must be one valid CIDR when PG_METRICS_CIDR is set" ;;
+  esac
+  expect_ok "scr025_origins_${case_name//-/_}_abort_before_initdb" \
+    aborts_before_initdb "$run_id-origins-$case_name" "$message"
+  expect_ok "scr025_origins_${case_name//-/_}_stay_down_after_restart" \
+    stays_down_after_restart "$run_id-origins-$case_name" "$message"
+done
+for origins in "10.77.0.0/16 10.77.9.0/24" "10.77.9.9/16 10.77.0.0/24" "10.0.0.0/7 11.255.0.0/16" \
+  "10.0.0.128/25 10.0.0.200/32" "128.0.0.0/1 200.1.2.0/24" "fd00::/8 fd12:3456::/48" \
+  "fd00:db8::/33 fd00:db8:7fff::1/128" "::/1 ::1/128" "1:2:3:4:5:6:7:7/128 1:2:3:4:5:6:7:0/125" \
+  "FD00:DB8::/64 fd00:0db8:0:0:1::/80"; do
+  expect_ok "scr025_overlap_refused_${origins// /_and_}" \
+    origins_are_refused_either_way_round "${origins% *}" "${origins#* }"
+done
+for origins in "10.77.0.0/24 10.77.1.0/24" "10.0.0.0/9 10.128.0.0/9" "10.0.0.0/25 10.0.0.128/25" \
+  "10.0.0.1/32 10.0.0.2/32" "fd00:db8::/64 fd00:db8:0:1::/64" "fd00:db8::/33 fd00:db8:8000::/33" \
+  "::1/128 ::2/128" "10.0.0.0/8 a00::/8"; do
+  expect_value "scr025_separate_origins_accepted_${origins// /_and_}" separate \
+    origins_verdict "${origins% *}" "${origins#* }"
+done
+for allowed in "" samenet samehost 10.77.0.0/16; do
+  expect_value "scr025_${allowed:-default}_accepted_without_metrics_cidr" separate origins_verdict "$allowed" ""
+done
+
+expect_value wp006_metrics_logs_in_from_metrics_subnet myjcard_metrics \
+  from_metrics_subnet myjcard_metrics "SELECT current_user"
+expect_error wp006_metrics_wrong_password_rejected_from_metrics_subnet "password authentication failed" \
+  run_sql "$client_metrics" "$server_metrics" myjcard_metrics wrong-password "SELECT 1"
+expect_error wp006_metrics_rejected_from_backend_subnet "pg_hba.conf rejects connection" \
+  from_backend myjcard_metrics "SELECT 1"
+expect_error wp006_metrics_rejected_from_loopback "pg_hba.conf rejects connection" \
+  run_sql "$server_metrics" 127.0.0.1 myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
+expect_error wp006_metrics_rejected_from_samenet_without_metrics_cidr "pg_hba.conf rejects connection" \
+  as_role myjcard_metrics "SELECT 1"
+expect_error wp006_metrics_rejected_from_loopback_without_metrics_cidr "pg_hba.conf rejects connection" \
+  run_sql "$server" 127.0.0.1 myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
+for role in myjcard_owner myjcard_app myjcard_ro myjcard_backup; do
+  expect_value "wp006_${role}_logs_in_from_backend_subnet" "$role" from_backend "$role" "SELECT current_user"
+  expect_error "wp006_${role}_refused_from_metrics_subnet" "no pg_hba.conf entry" \
+    from_metrics_subnet "$role" "SELECT 1"
+done
+expect_error wp006_superuser_rejected_from_metrics_subnet "pg_hba.conf rejects connection" \
+  from_metrics_subnet postgres "SELECT 1"
+expect_error wp006_superuser_rejected_from_loopback "pg_hba.conf rejects connection" \
+  run_sql "$server_metrics" 127.0.0.1 postgres "$pw_postgres" "SELECT 1"
+for loopback in 127.0.0.1 ::1; do
+  expect_value "wp006_app_logs_in_from_loopback_${loopback}_with_explicit_cidr" myjcard_app \
+    run_sql "$server_files" "$loopback" myjcard_app "$pw_myjcard_app" "SELECT current_user"
+done
+for role in myjcard_owner myjcard_ro myjcard_backup; do
+  expect_error "wp006_${role}_refused_from_loopback_with_explicit_cidr" "no pg_hba.conf entry" \
+    run_sql "$server_files" 127.0.0.1 "$role" "$(password_of "$role")" "SELECT 1"
+done
+expect_ok wp006_healthcheck_is_not_refused_with_explicit_cidr \
+  loopback_healthcheck_logs_no_rejection_with_explicit_cidr
+
+expect_ok wp006_owner_creates_probe_table from_backend myjcard_owner \
+  "CREATE TABLE app.wp006_probe (id int); INSERT INTO app.wp006_probe VALUES (1);
+   CREATE VIEW app.wp006_probe_stats AS SELECT count(*) AS total FROM app.wp006_probe"
+expect_value wp006_app_reads_probe_table 1 from_backend myjcard_app "SELECT id FROM app.wp006_probe"
+expect_error wp006_metrics_cannot_read_app_table "permission denied for schema app" \
+  from_metrics_subnet myjcard_metrics "SELECT id FROM app.wp006_probe"
+expect_error wp006_metrics_cannot_read_app_view "permission denied for schema app" \
+  from_metrics_subnet myjcard_metrics "SELECT total FROM app.wp006_probe_stats"
+expect_value wp006_metrics_holds_no_privilege_on_app_relations 0 \
+  from_metrics_subnet myjcard_metrics "SELECT count(*) FROM pg_class
+    WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'app') AND relkind IN ('r', 'v')
+    AND has_table_privilege(oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')"
+expect_error wp006_metrics_cannot_create_in_app "permission denied for schema app" \
+  from_metrics_subnet myjcard_metrics "CREATE TABLE app.wp006_metrics (id int)"
+expect_error wp006_metrics_cannot_create_in_public "permission denied for schema public" \
+  from_metrics_subnet myjcard_metrics "CREATE TABLE public.wp006_metrics (id int)"
+expect_error wp006_metrics_cannot_create_temp_table "permission denied to create temporary tables" \
+  from_metrics_subnet myjcard_metrics "CREATE TEMP TABLE wp006_tmp (id int)"
+expect_value wp006_metrics_is_member_of_no_role 0 from_metrics_subnet myjcard_metrics \
+  "SELECT count(*) FROM pg_roles WHERE rolname <> current_user AND pg_has_role(current_user, oid, 'MEMBER')"
+expect_value wp006_metrics_can_execute_pg_ls_waldir t from_metrics_subnet myjcard_metrics \
+  "SELECT count(*) > 0 FROM pg_ls_waldir()"
+expect_error wp006_app_cannot_execute_pg_ls_waldir "permission denied for function pg_ls_waldir" \
+  from_backend myjcard_app "SELECT count(*) FROM pg_ls_waldir()"
+expect_error wp006_metrics_cannot_execute_pg_ls_logdir "permission denied for function pg_ls_logdir" \
+  from_metrics_subnet myjcard_metrics "SELECT count(*) FROM pg_ls_logdir()"
+expect_value scr025_only_these_large_object_functions_are_open_to_any_role \
+  "lo_close(integer),lo_get(oid),lo_get(oid,bigint,integer),lo_lseek(integer,integer,integer),lo_lseek64(integer,bigint,integer),lo_open(oid,integer),lo_tell(integer),lo_tell64(integer),lo_unlink(oid),loread(integer,integer)" \
+  superuser_of_metrics_server "SELECT string_agg(DISTINCT p.oid::regprocedure::text COLLATE \"C\", ','
+    ORDER BY p.oid::regprocedure::text COLLATE \"C\")
+    FROM pg_proc AS p, pg_roles AS r WHERE p.prosrc LIKE 'be\\_lo%' AND NOT r.rolsuper
+    AND has_function_privilege(r.oid, p.oid, 'EXECUTE')"
+for role in myjcard_owner myjcard_app myjcard_ro myjcard_backup myjcard_metrics; do
+  connect=from_backend
+  [ "$role" != myjcard_metrics ] || connect=from_metrics_subnet
+  for call in "${large_object_writes[@]}"; do
+    expect_error "scr025_${role}_cannot_call_${call}" "permission denied for function ${call%%(*}" \
+      "$connect" "$role" "SELECT $call"
+  done
+done
+expect_value scr025_superuser_can_still_create_large_objects 1 \
+  superuser_of_metrics_server "SELECT lo_unlink(lo_create(0))"
+expect_value scr025_no_large_object_exists 0 \
+  superuser_of_metrics_server "SELECT count(*) FROM pg_largeobject_metadata"
+expect_ok wp006_metrics_cannot_see_sql_of_other_sessions metrics_role_cannot_see_sql_of_other_sessions
+expect_value wp006_metrics_cannot_see_statement_text_of_other_roles "<insufficient privilege>" \
+  from_metrics_subnet myjcard_metrics "SELECT DISTINCT query FROM pg_stat_statements
+    WHERE userid <> (SELECT oid FROM pg_roles WHERE rolname = current_user)"
+expect_ok wp006_metrics_connection_limit_is_five metrics_role_connection_limit_applies 5
+expect_error wp006_metrics_statement_timeout_applies "canceling statement due to statement timeout" \
+  from_metrics_subnet myjcard_metrics "SELECT pg_sleep(8)"
+expect_value wp006_only_metrics_role_has_limits "myjcard_metrics:5:statement_timeout=5s" \
+  superuser_of_metrics_server "SELECT string_agg(format('%s:%s:%s', rolname, rolconnlimit,
+    array_to_string(rolconfig, ',')), ',') FROM pg_roles
+    WHERE rolname LIKE 'myjcard%' AND (rolconnlimit <> -1 OR rolconfig IS NOT NULL)"
+
 compose_rendered="$(compose_config)" || true
 expect_ok ac4_compose_dev_config_is_valid compose_contains '"name": "myjcard-dev"'
 expect_ok ac4_compose_mounts_named_volume_at_var_lib_postgresql \
   compose_contains '"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql"'
 expect_ok ac4_compose_healthcheck_uses_tcp_loopback \
   compose_contains "\"test\": [ \"CMD-SHELL\", \"$healthcheck\" ]"
+expect_ok wp006_env_example_provides_metrics_password \
+  compose_contains '"MYJCARD_METRICS_PASSWORD": "dev_metrics"'
 expect_ok ac4_compose_publishes_only_on_loopback compose_contains '"host_ip": "127.0.0.1"'
 
 expect_ok ac6_owner_can_create_table_in_app as_role myjcard_owner \
@@ -656,6 +1033,20 @@ expect_value secrets_log_settings_hide_values "terse,0,0" \
     current_setting('log_parameter_max_length'), current_setting('log_parameter_max_length_on_error'))"
 expect_value secrets_absent_from_pg_stat_statements 0 \
   as_superuser "SELECT count(*) FROM pg_stat_statements WHERE query ~* '(create|alter) +role'"
+
+wait_ready "$server_upgrade"
+expect_ok scr025_upgrade_precondition_volume_without_metrics_role downgrade_to_volume_without_metrics_role
+expect_error scr025_upgrade_precondition_metrics_cannot_log_in "password authentication failed" \
+  run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
+expect_ok scr025_readme_upgrade_runs run_readme_upgrade
+expect_value scr025_readme_upgrade_matches_a_new_volume "$fingerprint_before" \
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
+expect_value scr025_readme_upgrade_keeps_data 42 \
+  run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
+expect_value scr025_readme_upgrade_adds_metrics_role myjcard_metrics \
+  run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT current_user"
+expect_ok scr025_readme_upgrade_applies_new_hba upgraded_server_rejects_metrics_role_over_tcp
+expect_ok scr025_readme_upgrade_can_run_twice run_readme_upgrade
 
 expect_ok ac2_initialised_volume_restarts_and_serves restart_serves
 

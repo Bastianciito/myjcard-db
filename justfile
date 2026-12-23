@@ -29,7 +29,7 @@ down: (_require "docker")
 reset: _wipe up
 
 psql $role="myjcard_app": (_require "docker")
-    @[[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
+    @[[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup|metrics))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
     @{{ compose }} exec postgres bash -c 'var="${1^^}_PASSWORD"; PGPASSWORD="${!var}" exec psql -h /var/run/postgresql -U "$1" -d myjcard' _ "$role"
 
 logs: (_require "docker")
