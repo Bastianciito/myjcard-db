@@ -4,6 +4,7 @@ set -euo pipefail
 source /usr/local/lib/myjcard/inputs.sh
 
 require_postgres_superuser
+require_separate_origins
 allowed="$(allowed_cidr)"
 metrics="$(metrics_cidr)"
 metrics_rules=('host all myjcard_metrics all reject')
