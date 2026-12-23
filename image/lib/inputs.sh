@@ -5,6 +5,7 @@ password_variables=(
   MYJCARD_APP_PASSWORD
   MYJCARD_RO_PASSWORD
   MYJCARD_BACKUP_PASSWORD
+  MYJCARD_METRICS_PASSWORD
 )
 
 input_error() {
@@ -64,22 +65,33 @@ valid_ipv6_cidr() {
   fi
 }
 
+require_bounded_cidr() {
+  local name="$1" expected="$2" cidr="$3"
+  if ! valid_ipv4_cidr "$cidr" && ! valid_ipv6_cidr "$cidr"; then
+    input_error "${name} must be ${expected}, got ${cidr}"
+    return 1
+  fi
+  if [[ "${cidr##*/}" == 0 ]]; then
+    input_error "${name} must not allow every address, got ${cidr}"
+    return 1
+  fi
+}
+
 allowed_cidr() {
   local allowed="${PG_ALLOWED_CIDR:-samenet}"
   case "$allowed" in
     samenet | samehost) ;;
-    *)
-      if ! valid_ipv4_cidr "$allowed" && ! valid_ipv6_cidr "$allowed"; then
-        input_error "PG_ALLOWED_CIDR must be samenet, samehost or one valid CIDR, got ${allowed}"
-        return 1
-      fi
-      if [[ "${allowed##*/}" == 0 ]]; then
-        input_error "PG_ALLOWED_CIDR must not allow every address, got ${allowed}"
-        return 1
-      fi
-      ;;
+    *) require_bounded_cidr PG_ALLOWED_CIDR "samenet, samehost or one valid CIDR" "$allowed" || return 1 ;;
   esac
   printf '%s' "$allowed"
+}
+
+metrics_cidr() {
+  local metrics="${PG_METRICS_CIDR:-}"
+  if [[ -n "$metrics" ]]; then
+    require_bounded_cidr PG_METRICS_CIDR "one valid CIDR" "$metrics" || return 1
+  fi
+  printf '%s' "$metrics"
 }
 
 read_secret() {
@@ -109,6 +121,7 @@ validate_inputs() {
   local name
   require_postgres_superuser || return 1
   allowed_cidr >/dev/null || return 1
+  metrics_cidr >/dev/null || return 1
   for name in "${password_variables[@]}"; do
     read_secret "$name" >/dev/null || return 1
   done

@@ -1,5 +1,7 @@
 REVOKE ALL ON DATABASE myjcard FROM PUBLIC;
-GRANT CONNECT ON DATABASE myjcard TO myjcard_owner, myjcard_app, myjcard_ro, myjcard_backup;
+GRANT CONNECT ON DATABASE myjcard
+TO myjcard_owner, myjcard_app, myjcard_ro, myjcard_backup, myjcard_metrics;
+GRANT EXECUTE ON FUNCTION pg_ls_waldir() TO myjcard_metrics;
 
 CREATE SCHEMA IF NOT EXISTS app AUTHORIZATION myjcard_owner;
 ALTER SCHEMA app OWNER TO myjcard_owner;

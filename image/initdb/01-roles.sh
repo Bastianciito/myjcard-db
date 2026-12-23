@@ -31,7 +31,11 @@ ensure_role myjcard_owner MYJCARD_OWNER_PASSWORD
 ensure_role myjcard_app MYJCARD_APP_PASSWORD
 ensure_role myjcard_ro MYJCARD_RO_PASSWORD
 ensure_role myjcard_backup MYJCARD_BACKUP_PASSWORD
+ensure_role myjcard_metrics MYJCARD_METRICS_PASSWORD
 
 run_psql <<'SQL'
 GRANT pg_read_all_data TO myjcard_backup;
+SET pg_stat_statements.track_utility = off;
+ALTER ROLE myjcard_metrics CONNECTION LIMIT 5;
+ALTER ROLE myjcard_metrics SET statement_timeout = '5s';
 SQL
