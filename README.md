@@ -24,8 +24,9 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 | `myjcard_app` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on tables of `myjcard_owner` in `app`, no DDL |
 | `myjcard_ro` | `USAGE` on `app`; `SELECT` only on views granted by their migration |
 | `myjcard_backup` | Member of `pg_read_all_data`, for `pg_dump` |
+| `myjcard_metrics` | `EXECUTE` on `pg_ls_waldir()` for the Postgres exporter; no access to `app`, no `pg_monitor`; at most 5 connections, `statement_timeout` of 5 s |
 
-Besides the superuser, only these four roles may connect, and only to database `myjcard`: `pg_hba.conf` admits no other database for them. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects.
+Besides the superuser, only these five roles may connect, and only to database `myjcard`: `pg_hba.conf` admits no other database for them. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects.
 
 ## Configuration
 
@@ -36,10 +37,16 @@ Besides the superuser, only these four roles may connect, and only to database `
 | `MYJCARD_APP_PASSWORD` or `MYJCARD_APP_PASSWORD_FILE` | `myjcard_app` password |
 | `MYJCARD_RO_PASSWORD` or `MYJCARD_RO_PASSWORD_FILE` | `myjcard_ro` password |
 | `MYJCARD_BACKUP_PASSWORD` or `MYJCARD_BACKUP_PASSWORD_FILE` | `myjcard_backup` password |
-| `PG_ALLOWED_CIDR` | Clients allowed over TCP: `samenet` (default), `samehost` or one valid IPv4 or IPv6 CIDR; anything else, or a `/0` prefix, aborts initialisation |
+| `MYJCARD_METRICS_PASSWORD` or `MYJCARD_METRICS_PASSWORD_FILE` | `myjcard_metrics` password |
+| `PG_ALLOWED_CIDR` | Clients allowed over TCP, for every role except `postgres` and `myjcard_metrics`: `samenet` (default), `samehost` or one valid IPv4 or IPv6 CIDR; anything else, or a `/0` prefix, aborts initialisation |
+| `PG_METRICS_CIDR` | Optional: the only TCP origin of `myjcard_metrics`, one valid IPv4 or IPv6 CIDR (no keywords, no `/0` prefix; anything else aborts initialisation). Unset or empty, that role cannot log in over TCP |
 | `POSTGRES_USER` | Must stay `postgres` (the default); any other value aborts initialisation |
 
-Each password comes from exactly one of the two variables. `entrypoint.sh` checks every variable before initdb runs, so a missing password, both variables set, a bad `PG_ALLOWED_CIDR` or another superuser name stops the container before any data exists. The last initdb script leaves `myjcard-initdb-complete` in the data directory; a data directory without it is never started, so an interrupted initialisation leaves the database down, not open. Every connection, socket included, authenticates with `scram-sha-256`. Logs are terse and never carry bind parameter values or row content. The initdb scripts run only when the volume is empty, so changing them or `PG_ALLOWED_CIDR` needs `just reset` locally; volumes created before the completion marker existed need it too.
+Each password comes from exactly one of the two variables. `entrypoint.sh` checks every variable before initdb runs, so a missing password, both variables set, a bad `PG_ALLOWED_CIDR` or `PG_METRICS_CIDR`, or another superuser name stops the container before any data exists. The last initdb script leaves `myjcard-initdb-complete` in the data directory; a data directory without it is never started, so an interrupted initialisation leaves the database down, not open. Every connection, socket included, authenticates with `scram-sha-256`. Logs are terse and never carry bind parameter values or row content. The initdb scripts run only when the volume is empty, so changing them, `PG_ALLOWED_CIDR` or `PG_METRICS_CIDR` needs `just reset` locally; volumes created before the completion marker existed need it too.
+
+`myjcard_app` is also admitted from loopback, whatever `PG_ALLOWED_CIDR` says, so the healthcheck works inside the container. `myjcard_metrics` is refused from every address outside `PG_METRICS_CIDR`, even those `PG_ALLOWED_CIDR` admits. `samenet` covers every network the container is attached to, so a server that also sits on a metrics network must set `PG_ALLOWED_CIDR` to an explicit subnet to keep the other roles out of it.
+
+`just up` creates `.env` only when it is missing. An older `.env` needs the line `MYJCARD_METRICS_PASSWORD=dev_metrics` before `just reset`; without it the new volume is not initialised.
 
 ## Development
 
