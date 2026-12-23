@@ -24,7 +24,7 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 | `myjcard_app` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on tables of `myjcard_owner` in `app`, no DDL |
 | `myjcard_ro` | `USAGE` on `app`; `SELECT` only on views granted by their migration |
 | `myjcard_backup` | Member of `pg_read_all_data`, for `pg_dump` |
-| `myjcard_metrics` | `EXECUTE` on `pg_ls_waldir()` for the Postgres exporter; no access to `app`, no `pg_monitor`; at most 5 connections, `statement_timeout` of 5 s |
+| `myjcard_metrics` | `EXECUTE` on `pg_ls_waldir()` for the Postgres exporter; no access to `app`, no `pg_monitor`; at most 5 connections, `statement_timeout` of 5 s, `temp_file_limit` of 64 MB, which only the superuser can change |
 
 Besides the superuser, only these five roles may connect, and only to database `myjcard`: `pg_hba.conf` admits no other database for them. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects. No other role can create temporary tables, or create or write large objects.
 
@@ -52,9 +52,17 @@ Each password comes from exactly one of the two variables. `entrypoint.sh` check
 
 `just reset` deletes the local data. To apply the current roles, privileges and `pg_hba.conf` to a database that already has data, and keep it:
 
-1. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
-2. Run `just up`, which recreates the container with the current image and keeps the volume.
-3. Run the initdb scripts again; they are idempotent and touch no table:
+1. While the database is still running, save a copy of its data. Git ignores `*.dump`. Continue only if the command succeeds:
+
+```sh
+docker compose -f compose.dev.yaml exec -T postgres bash -euo pipefail <<'DUMP' >myjcard-before-update.dump
+PGPASSWORD="$MYJCARD_BACKUP_PASSWORD" pg_dump -w -Fc -h /var/run/postgresql -U myjcard_backup -d myjcard
+DUMP
+```
+
+2. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
+3. Run `just up`, which recreates the container with the current image and keeps the volume.
+4. Run the initdb scripts again; they are idempotent and touch no table. Sessions already open keep their old limits until they reconnect:
 
 ```sh
 docker compose -f compose.dev.yaml exec -T postgres bash -euo pipefail <<'UPGRADE'

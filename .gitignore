@@ -11,3 +11,4 @@ CLAUDE.local.md
 *.key
 age.key
 *.agekey
+*.dump
