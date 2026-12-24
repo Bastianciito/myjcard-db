@@ -35,6 +35,8 @@ grep -Fxq "name: $TEST_PROJECT" compose.dev.yaml || refuse "compose.dev.yaml doe
 name="$("$REAL_DOCKER" compose -f compose.dev.yaml config --format json | jq -r .name)" || refuse "no Compose project"
 [ "$name" = "$TEST_PROJECT" ] || refuse "the Compose project is $name"
 [ ! -e "$UNREACHABLE_FILE" ] || { echo "injected: docker is unreachable" >&2; exit 1; }
+export SCRIPT_PID="$PPID"
+if [ -n "${SKIP_ON:-}" ] && [[ "$*" == *"$SKIP_ON"* ]]; then exit 0; fi
 if [ -n "${HOOK_ON:-}" ] && [[ "$*" == *"$HOOK_ON"* ]]; then bash -euo pipefail -c "$HOOK" </dev/null; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then
   if [ "$FAIL_ON" = pg_dump ]; then "$REAL_DOCKER" "$@" | head -c 3000; fi
@@ -208,12 +210,14 @@ waiting_restores() {
 }
 readers() { as_superuser "SELECT count(*) FROM pg_stat_activity WHERE usename = 'myjcard_owner' AND query LIKE '%pg_sleep%'"; }
 
+restore_started() { [ ! -e "$bin/restoring" ] || echo yes; }
+
 wait_until() {
   local expected="$1" attempt
   shift
-  for attempt in $(seq 1 60); do
+  for attempt in $(seq 1 300); do
     [ "$("$@")" != "$expected" ] || return 0
-    sleep 0.25
+    sleep 0.05
   done
   printf 'still not %s after %s attempts: %s\n' "$expected" "$attempt" "$*" >&2
   return 1
@@ -227,7 +231,7 @@ start_restore_in_its_own_group() {
 }
 
 interrupt_restore() {
-  kill -INT -- "-$restore_group" 2>/dev/null || true
+  kill -s "${1:-INT}" -- "-$restore_group" 2>/dev/null || true
   wait "$restore_group" || true
 }
 
@@ -247,12 +251,85 @@ interrupted_while_waiting_for_a_lock() {
   [ "$(data)" = 7 ] || { printf 'the data changed: %s' "$(data)"; return 1; }
 }
 
+processes_in_the_container() { "$real_docker" top "$project-postgres-1" -eo pid,args; }
+unconnected_restores() { processes_in_the_container | grep -c '[p]g_restore .*application_name=myjcard_restore' || true; }
+in_container_as_root() { "$real_docker" exec -i -u 0:0 "$project-postgres-1" bash -c "$1"; }
+
+interrupted_before_it_connects() {
+  local found status=0
+  in_container_as_root 'cat >/usr/local/sbin/pg_restore; chmod 0755 /usr/local/sbin/pg_restore' <<'SLOW'
+#!/bin/bash
+for _ in {1..200}; do sleep 0.1; done
+SLOW
+  start_restore_in_its_own_group
+  wait_until 1 unconnected_restores || status=1
+  interrupt_restore
+  found="$(unconnected_restores)"
+  in_container_as_root 'rm /usr/local/sbin/pg_restore'
+  [ "$status" = 0 ] || return 1
+  [ "$found" = 0 ] || { printf 'pg_restore still runs in the container'; return 1; }
+  grep -q 'the restore failed and changed nothing' "$bin/restore-output" || { cat "$bin/restore-output"; return 1; }
+}
+
+interrupted_but_its_session_remains() {
+  SKIP_ON="pg_terminate_backend" HOOK_ON=pg_restore HOOK="$reader" start_restore_in_its_own_group
+  wait_until 1 waiting_restores || return 1
+  interrupt_restore
+  [ "$(restore_sessions)" = 1 ] || { printf 'the session ended too early to prove anything'; return 1; }
+  grep -q 'may still be running' "$bin/restore-output" || { cat "$bin/restore-output"; return 1; }
+}
+
+quit_reports_what_happened() {
+  HOOK_ON=pg_restore HOOK="$reader" start_restore_in_its_own_group
+  wait_until 1 waiting_restores || return 1
+  interrupt_restore QUIT
+  wait_until yes restore_reported || { cat "$bin/restore-output"; return 1; }
+  [ "$(restore_sessions)" = 0 ] || { printf 'the restore is still in the server'; return 1; }
+  wait_until 0 readers || return 1
+  [ "$(data)" = 7 ] || { printf 'the data changed: %s' "$(data)"; return 1; }
+}
+restore_reported() { ! grep -q 'the restore failed and changed nothing' "$bin/restore-output" || echo yes; }
+
+allow_connections_as_written() {
+  local command
+  command="$(grep -F 'ALLOW_CONNECTIONS true' "$repo_root/README.md")" || { printf 'not in the README'; return 1; }
+  PATH="$bin:$PATH" bash -euo pipefail -c "$command" </dev/null
+}
+deletion_started() { [ ! -e "$bin/deleting" ] || echo yes; }
+deletion_finishes_when_interrupted() {
+  local signal="$1" delay="$2" reset_group tables
+  rm -f "$bin/deleting"
+  as_owner "CREATE TABLE IF NOT EXISTS app.kept (id int)"
+  set -m
+  HOOK_ON="down --volumes" HOOK=": >'$bin/deleting'" PATH="$bin:$PATH" just reset >"$bin/reset-output" 2>&1 </dev/null &
+  reset_group=$!
+  set +m
+  wait_until yes deletion_started || return 1
+  sleep "$delay"
+  kill -s "$signal" -- "-$reset_group" 2>/dev/null || true
+  wait "$reset_group" || true
+  grep -q 'can no longer be stopped' "$bin/reset-output" || { cat "$bin/reset-output"; return 1; }
+  wait_until yes deletion_ended || { printf 'the script still runs'; return 1; }
+  recipe up || return 1
+  tables="$(app_tables 2>&1)"
+  [ "$tables" = 0 ] || { printf 'tables: %s, output: %s' "$tables" "$(<"$bin/reset-output")"; return 1; }
+}
+deletion_ended() { pgrep -g "$reset_group" >/dev/null || echo yes; }
+superuser_elsewhere() {
+  PATH="$bin:$PATH" docker compose -f compose.dev.yaml exec -T postgres bash -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -q -w -tA -h /var/run/postgresql -U postgres -d postgres -c "$1"' _ "$1" </dev/null
+}
+stopped_reset() {
+  failed_reset "$@"
+  expect_value "wp007_connections_are_allowed_again_$1" 7 data
+}
+
 message_matches_what_happened() {
   local delay="$1" marks output
   as_owner "UPDATE app.big SET mark = 'new'"
   rm -f "$bin/restoring"
   HOOK_ON=pg_restore HOOK=": >'$bin/restoring'" start_restore_in_its_own_group
-  until [ -e "$bin/restoring" ]; do sleep 0.05; done
+  wait_until yes restore_started || return 1
   sleep "$delay"
   interrupt_restore
   [ "$(restore_sessions)" = 0 ] || { printf 'the restore is still in the server'; return 1; }
@@ -328,6 +405,8 @@ failed_backup halfway_through_the_dump env FAIL_ON=pg_dump PATH="$bin:$PATH" jus
 failed_backup when_the_trial_restore_fails env FAIL_ON=pg_restore PATH="$bin:$PATH" just backup
 failed_backup when_interrupted env FAIL_ON=pg_restore SIGNAL_ON_FAIL=TERM PATH="$bin:$PATH" scripts/local-data.sh backup
 expect_value wp007_failed_backups_remove_the_temporary_database myjcard,postgres,template0,template1 databases
+failed_backup when_quit env FAIL_ON=pg_restore SIGNAL_ON_FAIL=QUIT PATH="$bin:$PATH" scripts/local-data.sh backup
+expect_value wp007_quit_backup_removes_the_temporary_database myjcard,postgres,template0,template1 databases
 failed_backup when_the_temporary_database_cannot_be_removed env FAIL_ON=dropdb PATH="$bin:$PATH" just backup
 
 mkdir "$bin/fixed"
@@ -352,10 +431,19 @@ expect_value wp007_backup_leaves_no_file_when_a_role_is_missing "$files_before" 
 failed_reset when_a_role_is_missing "does not have: helper$" reset_as_written
 as_superuser "REVOKE USAGE ON SCHEMA app FROM helper; DROP ROLE helper, unused"
 
+as_superuser "ALTER SCHEMA app RENAME TO elsewhere"
+expect_refusal wp007_backup_refuses_a_database_without_the_schema "the copy has no schema app" backup
+expect_value wp007_backup_leaves_no_file_without_the_schema "$files_before" files
+failed_reset without_the_schema "the copy has no schema app" reset_as_written
+expect_refusal wp007_restore_refuses_a_database_without_the_schema "myjcard has no schema app" restore "$copy"
+as_superuser "ALTER SCHEMA elsewhere RENAME TO app"
+
+as_superuser "CREATE DATABASE myjcard_backup_check"
 "$real_docker" exec -u 0:0 "$project-postgres-1" bash -c \
   'printf "#!/bin/sh\\necho Avail\\necho 200000000\\n" >/usr/local/sbin/df; chmod 0755 /usr/local/sbin/df'
 expect_refusal wp007_backup_stops_without_room_for_the_trial "needs [0-9]* MB free in the database volume, which has 190 MB" \
-  env FAIL_ON=createdb PATH="$bin:$PATH" just backup
+  env FAIL_ON=pg_dump PATH="$bin:$PATH" just backup
+expect_value wp007_backup_removes_a_leftover_database_before_the_space_check myjcard,postgres,template0,template1 databases
 expect_value wp007_backup_leaves_no_file_without_room "$files_before" files
 failed_reset without_room_for_the_trial "MB free in the database volume" reset_as_written
 "$real_docker" exec -u 0:0 "$project-postgres-1" rm /usr/local/sbin/df
@@ -373,9 +461,18 @@ expect_refusal wp007_restore_refuses_while_another_session_is_connected "stop th
 expect_value wp007_refused_restore_changes_nothing 7 data
 failed_reset while_another_session_is_connected "stop the API.*myjcard_app" while_connected reset_as_written
 expect_ok wp007_interrupted_restore_waiting_for_a_lock_changes_nothing interrupted_while_waiting_for_a_lock
-expect_refusal wp007_restore_admits_when_the_outcome_is_unknown "may have finished in the server; check the data" \
+expect_refusal wp007_restore_admits_when_the_outcome_is_unknown "may have finished or may still be running; run docker compose -f compose.dev.yaml restart, then check the data" \
   env HOOK_ON=pg_restore HOOK=': >"$UNREACHABLE_FILE"' FAIL_ON=pg_restore PATH="$bin:$PATH" just restore "$copy"
 rm "$UNREACHABLE_FILE"
+expect_ok wp007_quit_restore_ends_in_the_server_and_says_so quit_reports_what_happened
+expect_ok wp007_restore_interrupted_before_it_connects_is_ended interrupted_before_it_connects
+expect_ok wp007_restore_does_not_claim_an_outcome_while_its_session_remains interrupted_but_its_session_remains
+wait_until 0 readers
+wait_until 0 restore_sessions
+expect_value wp007_that_restore_changed_nothing 7 data
+expect_refusal wp007_restore_reports_even_when_interrupted_again "had already finished" \
+  env LOSE_ANSWER_OF=pg_restore HOOK_ON=pg_terminate_backend HOOK='kill -TERM "$SCRIPT_PID"' PATH="$bin:$PATH" just restore "$copy"
+as_owner "UPDATE app.kept SET id = 7"
 expect_refusal wp007_restore_says_when_it_had_already_finished "had already finished: the database now holds the copy" \
   env LOSE_ANSWER_OF=pg_restore PATH="$bin:$PATH" just restore "$copy"
 expect_value wp007_that_restore_had_really_finished 42 data
@@ -391,6 +488,27 @@ writer='"$REAL_DOCKER" compose -f compose.dev.yaml exec -T postgres bash -c "PGP
   psql -X -q -h /var/run/postgresql -U myjcard_owner -d myjcard -c \"INSERT INTO app.later VALUES (1)\""'
 failed_reset when_data_is_written_during_the_backup "changed during the backup" \
   env HOOK_ON=pg_dump HOOK="$writer" PATH="$bin:$PATH" just reset
+stopped_reset when_data_is_written_after_the_backup "changed during the backup" \
+  env HOOK_ON="ALLOW_CONNECTIONS false" HOOK="$writer" PATH="$bin:$PATH" just reset
+stopped_reset when_a_client_connects_after_the_backup "stop the API.*myjcard_owner" \
+  env HOOK_ON="ALLOW_CONNECTIONS false" HOOK="$reader" PATH="$bin:$PATH" just reset
+wait_until 0 readers
+stopped_reset when_the_deletion_fails "injected failure" env FAIL_ON="down --volumes" PATH="$bin:$PATH" just reset
+for signal in HUP INT QUIT TERM; do
+  stopped_reset "when_interrupted_by_$signal" "nothing was deleted" \
+    env HOOK_ON="ALLOW_CONNECTIONS false" HOOK="kill -$signal \"\$SCRIPT_PID\"" PATH="$bin:$PATH" just reset
+done
+stopped_reset when_interrupted_again_while_stopping "injected failure" \
+  env FAIL_ON="down --volumes" HOOK_ON="ALLOW_CONNECTIONS true" HOOK='kill -TERM "$SCRIPT_PID"' PATH="$bin:$PATH" just reset
+stopped_reset when_the_container_was_already_stopped "injected failure" \
+  env FAIL_ON="down --volumes" HOOK_ON="down --volumes" HOOK='"$REAL_DOCKER" stop "$TEST_PROJECT-postgres-1"' \
+  PATH="$bin:$PATH" just reset
+expect_refusal wp007_reset_says_when_connections_may_stay_blocked "may still be blocked.*README" \
+  env HOOK_ON="down --volumes" HOOK=': >"$UNREACHABLE_FILE"; exit 1' PATH="$bin:$PATH" just reset
+rm "$UNREACHABLE_FILE"
+expect_value wp007_the_block_stayed_behind f superuser_elsewhere "SELECT datallowconn FROM pg_database WHERE datname = 'myjcard'"
+expect_ok wp007_readme_allows_connections_again allow_connections_as_written
+expect_value wp007_connections_work_after_the_readme_command 7 data
 failed_reset halfway_through_its_backup "saved no copy" env FAIL_ON=pg_dump PATH="$bin:$PATH" just reset
 if fresh="$(reset_as_written 2>"$bin/reset-errors" | grep '^myjcard-.*\.dump$')"; then
   pass wp007_reset_prints_the_name_of_its_fresh_copy
@@ -400,9 +518,11 @@ else
 fi
 expect_value wp007_reset_deletes_the_data 0 app_tables
 expect_ok wp007_fresh_copy_restores_as_written restore "$fresh"
-expect_value wp007_fresh_copy_holds_the_latest_data 7,1 as_owner \
+expect_value wp007_fresh_copy_holds_the_latest_data 7,2 as_owner \
   "SELECT (SELECT id FROM app.kept) || ',' || (SELECT count(*) FROM app.later)"
-expect_ok wp007_reset_before_an_older_copy recipe reset
+expect_ok wp007_reset_before_an_older_copy env HOOK_ON="down --volumes" \
+  HOOK="if $writer 2>'$bin/late-write'; then echo written >>'$bin/late-write'; fi" PATH="$bin:$PATH" just reset
+expect_ok wp007_no_client_can_write_just_before_the_deletion grep -q "not currently accepting connections" "$bin/late-write"
 expect_ok wp007_restore_of_the_older_copy restore "$copy"
 expect_value wp007_older_copy_recovers_its_data 42 data
 
@@ -415,6 +535,13 @@ for delay in 0 0.02 0.04 0.06 0.08 0.1 0.15 0.2 0.3 0.6; do
 done
 printf '     outcomes: %s\n' "$(sort "$bin/outcomes" | uniq -c | tr -s ' \n' ' ')"
 copy="$small_copy"
+
+for signal in HUP INT QUIT TERM; do
+  for delay in 0 0.1 0.2 0.3; do
+    expect_ok "wp007_deletion_finishes_after_${signal}_at_${delay//./_}_s" deletion_finishes_when_interrupted "$signal" "$delay"
+  done
+done
+expect_ok wp007_copy_restores_after_an_interrupted_deletion restore "$copy"
 
 volume="$(volume_created)"
 "$real_docker" stop "$project-postgres-1" >/dev/null
