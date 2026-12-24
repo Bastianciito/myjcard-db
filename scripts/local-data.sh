@@ -8,6 +8,8 @@ unpublished_checksum=""
 check_database_in_use=""
 restore_target="dbname=myjcard application_name=myjcard_restore"
 schema_before=""
+connections_blocked=""
+deletion_started=""
 image_roles="'postgres', 'myjcard_owner', 'myjcard_app', 'myjcard_ro', 'myjcard_backup', 'myjcard_metrics'"
 largest_wal_bytes=1073741824
 
@@ -94,8 +96,9 @@ backup() {
   umask 077
   set -o noclobber
   trap discard_unfinished_backup EXIT
-  trap 'exit 130' HUP INT TERM
+  trap 'exit 130' HUP INT QUIT TERM
   [[ ! -e "$copy" && ! -e "$copy.sha256" ]] || fail "$copy already exists"
+  drop_check_database
   require_free_space
   : >"$copy.partial"
   partial="$copy.partial"
@@ -103,7 +106,6 @@ backup() {
     </dev/null >>"$partial"
   checksum="$(checksum_line "$partial" "$copy")"
   check_database_in_use=yes
-  drop_check_database
   as_superuser createdb -w -T template0 "$check_database" </dev/null
   as_superuser pg_restore -w --single-transaction --exit-on-error -d "$check_database" <"$partial"
   require_restorable_elsewhere
@@ -148,13 +150,14 @@ end_restore_in_server() {
 report_unfinished_restore() {
   local status=$? schema_after=""
   trap - EXIT
-  trap '' HUP INT TERM
+  trap '' HUP INT QUIT TERM
   [[ $status != 0 ]] || exit 0
   if end_restore_in_server; then
     schema_after="$(schema_id)" || schema_after=""
   fi
   if [[ -z "$schema_after" ]]; then
-    printf 'error: the restore may have finished in the server; check the data before you go on\n' >&2
+    printf 'error: the restore may have finished or may still be running; run %s restart, then check the data\n' \
+      "docker compose -f compose.dev.yaml" >&2
   elif [[ "$schema_after" == "$schema_before" ]]; then
     printf 'error: the restore failed and changed nothing\n' >&2
   else
@@ -169,34 +172,69 @@ restore() {
   schema_before="$(schema_id)"
   [[ -n "$schema_before" ]] || fail "myjcard has no schema app, so this image did not create it"
   trap report_unfinished_restore EXIT
-  trap 'exit 130' HUP INT TERM
+  trap 'exit 130' HUP INT QUIT TERM
   as_superuser pg_restore -w --clean --if-exists --single-transaction --exit-on-error -d "$restore_target" <"$1"
 }
 
-report_refused_reset() {
-  local status=$?
-  [[ $status == 0 ]] || printf 'error: nothing was deleted\n' >&2
+allow_connections() {
+  local attempt
+  for attempt in 1 2 3; do
+    ((attempt == 1)) || docker compose -f compose.dev.yaml start --wait >&2 || true
+    if query postgres "ALTER DATABASE myjcard ALLOW_CONNECTIONS true"; then return 0; fi
+  done
+  return 1
 }
 
-before_reset() {
+report_stopped_reset() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT QUIT TERM
+  [[ $status != 0 ]] || exit 0
+  if [[ -z "$connections_blocked" ]] || allow_connections; then
+    printf 'error: nothing was deleted\n' >&2
+  elif [[ -z "$deletion_started" ]]; then
+    printf 'error: nothing was deleted, but connections to myjcard may still be blocked; see README.md\n' >&2
+  else
+    printf 'error: the data may be deleted, or connections to it may still be blocked; the new copy has it all; see README.md\n' >&2
+  fi
+  exit "$status"
+}
+
+delete_local_data() {
+  docker compose -f compose.dev.yaml down --volumes
+}
+
+reset() {
   local written
   case "$1" in
-    "$disposable") return ;;
+    "$disposable")
+      delete_local_data
+      return
+      ;;
     "") ;;
     *) fail "nothing was deleted; just reset makes its own copy, or use just reset $disposable to delete without one" ;;
   esac
-  trap report_refused_reset EXIT
+  trap report_stopped_reset EXIT
+  trap 'exit 130' HUP INT QUIT TERM
   require_no_sessions
   written="$(written_rows)"
   (backup)
+  connections_blocked=yes
+  query postgres "ALTER DATABASE myjcard ALLOW_CONNECTIONS false"
   require_no_sessions
   [[ "$(written_rows)" == "$written" ]] || fail "the database changed during the backup; try again"
+  deletion_started=yes
+  trap '' HUP INT QUIT TERM
+  printf 'deleting the local data; this can no longer be stopped\n' >&2
+  set -m
+  delete_local_data </dev/null &
+  wait "$!"
 }
 
 case "${1:-}" in
   backup) backup ;;
   verify) verify "${2:?usage: scripts/local-data.sh verify COPY}" ;;
   restore) restore "${2:?usage: scripts/local-data.sh restore COPY}" ;;
-  before-reset) before_reset "${2-}" ;;
-  *) fail "usage: scripts/local-data.sh backup | verify COPY | restore COPY | before-reset [$disposable]" ;;
+  reset) reset "${2-}" ;;
+  *) fail "usage: scripts/local-data.sh backup | verify COPY | restore COPY | reset [$disposable]" ;;
 esac

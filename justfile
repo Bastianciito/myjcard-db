@@ -39,7 +39,7 @@ verify $copy:
 restore $copy: (_require "docker")
     @scripts/local-data.sh restore "$copy"
 
-reset confirmation="": (_before_reset confirmation) _wipe up
+reset confirmation="": (_reset confirmation) up
 
 psql $role="myjcard_app": (_require "docker")
     @[[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup|metrics))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
@@ -48,11 +48,8 @@ psql $role="myjcard_app": (_require "docker")
 logs: (_require "docker")
     {{ compose }} logs --follow postgres
 
-_before_reset $confirmation: (_require "docker")
-    @scripts/local-data.sh before-reset "$confirmation"
-
-_wipe: (_require "docker")
-    {{ compose }} down --volumes
+_reset $confirmation: (_require "docker")
+    @scripts/local-data.sh reset "$confirmation"
 
 _env:
     @[ -f .env ] || { cp .env.example .env; echo "created .env from .env.example"; }
