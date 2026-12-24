@@ -319,6 +319,10 @@ superuser_elsewhere() {
   PATH="$bin:$PATH" docker compose -f compose.dev.yaml exec -T postgres bash -c \
     'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -q -w -tA -h /var/run/postgresql -U postgres -d postgres -c "$1"' _ "$1" </dev/null
 }
+without_automatic_maintenance() {
+  as_superuser "ALTER SYSTEM SET autovacuum = off"
+  as_superuser "SELECT pg_reload_conf()" >/dev/null
+}
 stopped_reset() {
   failed_reset "$@"
   expect_value "wp007_connections_are_allowed_again_$1" 7 data
@@ -367,6 +371,7 @@ expect_ok wp007_readme_backs_up_before_updating readme_backs_up_before_updating
 expect_ok wp007_up_starts_the_test_project recipe up
 [ "$failed" -eq 0 ] || exit 1
 volume="$(volume_created)"
+without_automatic_maintenance
 
 as_owner "CREATE TABLE app.kept (id int); INSERT INTO app.kept VALUES (42)"
 if copy="$(backup 2>"$bin/backup-errors")"; then
@@ -499,7 +504,7 @@ for signal in HUP INT QUIT TERM; do
     env HOOK_ON="ALLOW_CONNECTIONS false" HOOK="kill -$signal \"\$SCRIPT_PID\"" PATH="$bin:$PATH" just reset
 done
 stopped_reset when_interrupted_again_while_stopping "injected failure" \
-  env FAIL_ON="down --volumes" HOOK_ON="ALLOW_CONNECTIONS true" HOOK='kill -TERM "$SCRIPT_PID"' PATH="$bin:$PATH" just reset
+  env FAIL_ON="ALLOW_CONNECTIONS false" HOOK_ON="ALLOW_CONNECTIONS true" HOOK='kill -TERM "$SCRIPT_PID"' PATH="$bin:$PATH" just reset
 stopped_reset when_the_container_was_already_stopped "injected failure" \
   env FAIL_ON="down --volumes" HOOK_ON="down --volumes" HOOK='"$REAL_DOCKER" stop "$TEST_PROJECT-postgres-1"' \
   PATH="$bin:$PATH" just reset
@@ -536,6 +541,7 @@ done
 printf '     outcomes: %s\n' "$(sort "$bin/outcomes" | uniq -c | tr -s ' \n' ' ')"
 copy="$small_copy"
 
+without_automatic_maintenance
 for signal in HUP INT QUIT TERM; do
   for delay in 0 0.1 0.2 0.3; do
     expect_ok "wp007_deletion_finishes_after_${signal}_at_${delay//./_}_s" deletion_finishes_when_interrupted "$signal" "$delay"
