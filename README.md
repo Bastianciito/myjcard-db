@@ -57,20 +57,37 @@ Each password comes from exactly one of the two variables. `entrypoint.sh` check
 | Command | Does |
 |---------|------|
 | `just backup` | Saves a copy, proves that it can be restored by restoring it into a temporary database, saves its checksum and prints its name. If any step fails, it saves no copy |
-| `just restore <copy>` | Replaces the contents of the database with the copy, so later changes are lost. If it fails, nothing changes |
-| `just reset <copy>` | Deletes the local data, but only if the copy is still the one that `just backup` checked, and starts an empty database |
+| `just verify <copy>` | Fails if the copy is not exactly the one that `just backup` checked |
+| `just restore <copy>` | Verifies the copy and replaces the contents of the database with the copy, so later changes are lost. It refuses to start while the API or any other client is connected. If it fails, it says whether anything changed |
+| `just reset` | Saves a new copy as `just backup` does, prints its name, and only then deletes the local data and starts an empty database. If the copy fails, a client is connected or the database is not running, it deletes nothing |
 | `just reset delete-local-data` | Deletes the local data **without a copy** |
 
 Copies are named `myjcard-<UTC date and time>.dump`, stay in this folder, and only your user can read them. Git ignores them. Never edit or delete the `.sha256` file next to a copy: without it, the copy is refused.
 
-Stop the API before `just restore`. If the restore fails because `other objects depend on` something, those objects were created after the copy. Use the same copy to start again from an empty database:
+To go back to a copy, stop the API and run:
 
 ```sh
-just reset myjcard-YYYYMMDDTHHMMSSZ.dump
 just restore myjcard-YYYYMMDDTHHMMSSZ.dump
 ```
 
-These two commands are also the way back when the database does not start.
+If it fails because `other objects depend on` something, those objects were created after the copy. Start from an empty database instead; `just reset` saves the current data first:
+
+```sh
+just reset
+just restore myjcard-YYYYMMDDTHHMMSSZ.dump
+```
+
+If the database does not start, no new copy can be made. This checks an earlier copy, deletes the local data and restores the copy:
+
+```sh
+copy=myjcard-YYYYMMDDTHHMMSSZ.dump
+just verify "$copy" && just reset delete-local-data && just restore "$copy"
+```
+
+If one of these commands is killed by force (`kill -9`, a crash of the computer):
+
+- **`just backup` or `just reset`** can leave a `myjcard-*.dump.partial` file, which holds your data. Delete it with `rm myjcard-*.dump.partial`. The next backup removes the temporary database.
+- **`just restore`** can still finish inside the server without telling you. Run `docker compose -f compose.dev.yaml restart` to end it, and then check the data: it is either as before or the copy, never a mix.
 
 ## Updating an existing local database
 
@@ -107,7 +124,7 @@ Requirements: `git`, `jq`, [`just`](https://just.systems), [`pre-commit`](https:
 |--------|------|
 | `just up` | `docker compose -f compose.dev.yaml up -d --wait --build`: rebuilds the image and waits until the healthcheck (`pg_isready` as `myjcard_app` over TCP on `127.0.0.1`) passes; creates `.env` from `.env.example` if missing |
 | `just down` | Stops it, keeping the data |
-| `just backup`, `just restore <copy>`, `just reset <copy>` | See [Copying and restoring the local data](#copying-and-restoring-the-local-data) |
+| `just backup`, `just verify <copy>`, `just restore <copy>`, `just reset` | See [Copying and restoring the local data](#copying-and-restoring-the-local-data) |
 | `just psql [role]` | `psql` inside the container, as `myjcard_app` by default |
 | `just logs` | Follows the database logs |
 | `just check` | `gitleaks`, `sqlfluff` and the comment and private file checks of `myjcard-ci` through `pre-commit`, `tests/release.sh`, image build, `tests/privileges.sh` and `tests/local-data.sh` |
