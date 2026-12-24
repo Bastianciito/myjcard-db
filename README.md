@@ -24,7 +24,7 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 | `myjcard_app` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on tables of `myjcard_owner` in `app`, no DDL |
 | `myjcard_ro` | `USAGE` on `app`; `SELECT` only on views granted by their migration |
 | `myjcard_backup` | Member of `pg_read_all_data`, for `pg_dump` |
-| `myjcard_metrics` | `EXECUTE` on `pg_ls_waldir()` for the Postgres exporter; no access to `app`, no `pg_monitor`; at most 5 connections, `statement_timeout` of 5 s, `temp_file_limit` of 64 MB, which only the superuser can change |
+| `myjcard_metrics` | `EXECUTE` on `pg_ls_waldir()` for the Postgres exporter; no access to `app`, no `pg_monitor`; at most 5 connections, `statement_timeout` of 5 s, `temp_file_limit` of 64 MB per process. Only the superuser can change `temp_file_limit`; the role can change its own `statement_timeout`. These limits do not fully protect the disk from someone who has its password |
 
 Besides the superuser, only these five roles may connect, and only to database `myjcard`: `pg_hba.conf` admits no other database for them. Extensions `ltree`, `pg_trgm`, `citext` and `pg_stat_statements` live in schema `public`, where only the superuser may create objects. No other role can create temporary tables, or create or write large objects.
 
@@ -52,12 +52,16 @@ Each password comes from exactly one of the two variables. `entrypoint.sh` check
 
 `just reset` deletes the local data. To apply the current roles, privileges and `pg_hba.conf` to a database that already has data, and keep it:
 
-1. While the database is still running, save a copy of its data. Git ignores `*.dump`. Continue only if the command succeeds:
+1. While the database is still running, save a copy of its data. Each copy gets a new name with the UTC date and time, never replaces another file, and only your user can read it. Git ignores `*.dump`. Continue only if the command succeeds; if it fails, delete the incomplete file it left:
 
 ```sh
-docker compose -f compose.dev.yaml exec -T postgres bash -euo pipefail <<'DUMP' >myjcard-before-update.dump
+(
+umask 077
+set -o noclobber
+docker compose -f compose.dev.yaml exec -T postgres bash -euo pipefail <<'DUMP' >"myjcard-$(date -u +%Y%m%dT%H%M%SZ).dump"
 PGPASSWORD="$MYJCARD_BACKUP_PASSWORD" pg_dump -w -Fc -h /var/run/postgresql -U myjcard_backup -d myjcard
 DUMP
+)
 ```
 
 2. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
@@ -74,6 +78,18 @@ psql -X -q -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -U postgres -d myjcard -
 psql -X -q -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -U postgres -d myjcard -c 'SELECT pg_reload_conf()'
 UPGRADE
 ```
+
+### Restoring the copy
+
+Stop the API first, and put the name of your copy in the command. It replaces the current contents of the database with the copy, so later changes are lost. If it fails, nothing changes:
+
+```sh
+docker compose -f compose.dev.yaml exec -T postgres bash -euo pipefail -c '
+PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -w --clean --if-exists --single-transaction -h /var/run/postgresql -U postgres -d myjcard
+' <myjcard-YYYYMMDDTHHMMSSZ.dump
+```
+
+If the database does not start, or the restore fails because of objects created after the copy, run `just reset`, which deletes the local data, and then the same command.
 
 ## Development
 
