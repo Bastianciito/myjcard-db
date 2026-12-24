@@ -64,6 +64,7 @@ server_upgrade="$run_id-upgrade"
 secrets_dir="$(mktemp -d)"
 compose_dir="$(mktemp -d)"
 hold_dir="$(mktemp -d)"
+readme_dir="$(mktemp -d)"
 data_dir=/var/lib/postgresql/18/docker
 marker="$data_dir/myjcard-initdb-complete"
 healthcheck_args=(pg_isready -h 127.0.0.1 -U myjcard_app -d myjcard)
@@ -87,7 +88,7 @@ cleanup() {
     "$client" "$server_metrics" "$client_metrics" "$server_missing_metrics" "$server_upgrade" >/dev/null 2>&1 || true
   docker volume rm "$half_volume" >/dev/null 2>&1 || true
   docker network rm "$network" "$metrics_network" >/dev/null 2>&1 || true
-  rm -rf "$secrets_dir" "$compose_dir" "$hold_dir"
+  rm -rf "$secrets_dir" "$compose_dir" "$hold_dir" "$readme_dir"
 }
 trap cleanup EXIT
 
@@ -475,12 +476,65 @@ run_readme_upgrade() {
   docker exec -i "$server_upgrade" bash -euo pipefail <<<"$script" 2>&1
 }
 
-readme_dump_lists_kept_table() {
-  local script
-  script="$(readme_script DUMP)"
-  [ -n "$script" ] || { printf 'README has no dump script'; return 1; }
-  docker exec -i "$server_upgrade" bash -euo pipefail <<<"$script" |
-    docker exec -i "$server_upgrade" pg_restore -l | grep -c 'TABLE DATA app wp006_keep'
+readme_block_with() {
+  awk -v text="$1" '/^```sh$/ {inside = 1; block = ""; next}
+    /^```$/ {if (inside && index(block, text)) printf "%s", block; inside = 0}
+    inside {block = block $0 "\n"}' "$repo_root/README.md"
+}
+
+run_readme_block() {
+  local container="$1" block="$2"
+  [ -n "$block" ] || { printf 'README block not found'; return 1; }
+  mkdir -p "$readme_dir/bin" "$readme_dir/work"
+  cat >"$readme_dir/bin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+expected='compose -f compose.dev.yaml exec -T postgres'
+[ "${*:1:6}" = "$expected" ] || { echo "unexpected docker command: $*" >&2; exit 64; }
+exec "$REAL_DOCKER" exec -i "$README_CONTAINER" "${@:7}"
+SHIM
+  printf '#!/usr/bin/env bash\necho "${README_DATE:?}"\n' >"$readme_dir/bin/date"
+  chmod 0755 "$readme_dir/bin/docker" "$readme_dir/bin/date"
+  (
+    cd "$readme_dir/work"
+    umask 022
+    REAL_DOCKER="$(command -v docker)" README_CONTAINER="$container" README_DATE="$readme_date" \
+      PATH="$readme_dir/bin:$PATH" bash -c "$block" 2>&1
+  )
+}
+
+readme_dump() {
+  readme_date="$1" run_readme_block "$2" "$(readme_block_with pg_dump)"
+}
+
+readme_restore() {
+  local block
+  block="$(readme_block_with pg_restore)"
+  readme_date=unused run_readme_block "$1" "${block//myjcard-YYYYMMDDTHHMMSSZ.dump/myjcard-$2.dump}"
+}
+
+dump_checksum() {
+  cksum <"$readme_dir/work/myjcard-$1.dump"
+}
+
+dump_lists_kept_table() {
+  docker exec -i "$server_upgrade" pg_restore -l <"$readme_dir/work/myjcard-$1.dump" |
+    grep -c 'TABLE DATA app wp006_keep'
+}
+
+dump_permissions() {
+  find "$readme_dir/work" -name '*.dump' -perm 600 | wc -l | tr -d ' '
+}
+
+failed_restore_changes_nothing() {
+  local output
+  head -c 3000 "$readme_dir/work/myjcard-first.dump" >"$readme_dir/work/myjcard-truncated.dump"
+  if output="$(readme_restore "$server_upgrade" truncated)"; then
+    printf 'restored a truncated dump: %s' "$output"
+    return 1
+  fi
+  grep -q 'pg_restore: error' <<<"$output" || { printf '%s' "$output"; return 1; }
+  run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
 }
 
 readme_suggests_dump_before_upgrade() {
@@ -1100,7 +1154,15 @@ expect_ok scr025_upgrade_precondition_volume_without_metrics_role downgrade_to_v
 expect_error scr025_upgrade_precondition_metrics_cannot_log_in "password authentication failed" \
   run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
 expect_ok wp007_readme_suggests_dump_before_upgrade readme_suggests_dump_before_upgrade
-expect_value wp007_readme_dump_contains_existing_data 1 readme_dump_lists_kept_table
+expect_ok wp007_readme_dump_runs_as_written readme_dump first "$server_upgrade"
+expect_value wp007_readme_dump_contains_existing_data 1 dump_lists_kept_table first
+expect_value wp007_readme_dump_is_readable_only_by_its_owner 1 dump_permissions
+first_dump="$(dump_checksum first)" || true
+expect_error wp007_readme_dump_refuses_an_existing_file "cannot overwrite existing file" \
+  readme_dump first "$server_upgrade"
+expect_error wp007_readme_dump_with_database_down_fails "No such container" \
+  readme_dump second "$run_id-absent"
+expect_value wp007_readme_failed_dumps_keep_the_first_copy "$first_dump" dump_checksum first
 expect_ok scr025_readme_upgrade_runs run_readme_upgrade
 expect_value scr025_readme_upgrade_matches_a_new_volume "$fingerprint_before" \
   run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
@@ -1114,6 +1176,20 @@ expect_ok wp007_upgrade_precondition_metrics_role_without_temp_file_limit \
 expect_ok scr025_readme_upgrade_can_run_twice run_readme_upgrade
 expect_value wp007_readme_upgrade_limits_existing_metrics_role 64MB \
   run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SHOW temp_file_limit"
+
+expect_ok wp007_restore_precondition_data_changed run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" \
+  "UPDATE app.wp006_keep SET id = 7"
+expect_value wp007_readme_failed_restore_changes_nothing 7 failed_restore_changes_nothing
+expect_ok wp007_readme_restore_runs_as_written readme_restore "$server_upgrade" first
+expect_value wp007_readme_restore_recovers_data 42 \
+  run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
+expect_value wp007_readme_restore_keeps_roles_and_privileges "$fingerprint_before" \
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
+expect_ok wp007_readme_restore_into_a_new_volume readme_restore "$server_hold" first
+expect_value wp007_readme_restore_into_a_new_volume_recovers_data 42 \
+  run_sql "$server_hold" "$socket" myjcard_app x "SELECT id FROM app.wp006_keep"
+expect_value wp007_readme_restore_into_a_new_volume_keeps_privileges "$fingerprint_before" \
+  run_sql "$server_hold" "$socket" postgres x "$fingerprint_sql"
 
 expect_ok ac2_initialised_volume_restarts_and_serves restart_serves
 
