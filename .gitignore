@@ -12,3 +12,4 @@ CLAUDE.local.md
 age.key
 *.agekey
 *.dump
+*.dump.sha256

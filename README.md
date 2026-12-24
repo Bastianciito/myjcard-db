@@ -6,7 +6,7 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 
 | Path | Purpose |
 |------|---------|
-| `image/Dockerfile` | Official `postgres:18` image pinned by digest, running as `postgres` and without `gosu`: it refuses to start as root |
+| `image/Dockerfile` | Official `postgres:18` image pinned by digest, running as `postgres` and without `gosu`: it refuses to start the server as root |
 | `image/entrypoint.sh` | Wraps the official entrypoint: validates every input before initdb and refuses a half-initialised data directory |
 | `image/lib/inputs.sh` | Input validation shared by the entrypoint and the initdb scripts |
 | `image/postgresql.conf` | Server configuration |
@@ -14,6 +14,7 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 | `compose.dev.yaml` | Local database on `127.0.0.1:5432` |
 | `.env.example` | Development-only credentials |
 | `tests/privileges.sh` | Role, privilege and authentication test against throwaway containers; also the image check of the workflows |
+| `tests/release.sh` | Test of the first version and of the commit types that release |
 | `.github/workflows/` | Callers of the shared workflows of [`myjcard-ci`](https://github.com/Bastianciito/myjcard-ci) |
 
 ## Roles
@@ -65,10 +66,14 @@ DUMP
 )
 ```
 
-   Then check the copy, with its own name in the command, and continue only if it ends without an error:
+   Then check the copy and save its checksum, with the name of your copy in the three places. Continue only if it ends without an error. The checksum is saved once: never delete or replace it, because it shows whether the copy changed later:
 
 ```sh
-docker compose -f compose.dev.yaml exec -T postgres pg_restore -f /dev/null <myjcard-YYYYMMDDTHHMMSSZ.dump
+(
+set -o noclobber
+docker compose -f compose.dev.yaml exec -T postgres pg_restore -f /dev/null <myjcard-YYYYMMDDTHHMMSSZ.dump &&
+  shasum -a 256 myjcard-YYYYMMDDTHHMMSSZ.dump >myjcard-YYYYMMDDTHHMMSSZ.dump.sha256
+)
 ```
 
 2. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
@@ -96,13 +101,19 @@ PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -w --clean --if-exists --single-trans
 ' <myjcard-YYYYMMDDTHHMMSSZ.dump
 ```
 
-If the database does not start, or the restore fails because of objects created after the copy, the way back is `just reset`, which deletes the local data, and then the same command.
+Only two cases need a reset, which **deletes the local data**: the database does not start, or the restore fails with `cannot drop ... because other objects depend on it`, which means that objects were created after the copy. If the restore fails with any other error, do not reset: the copy may be damaged and the database may be the only good one left.
 
-Run `just reset` only if the copy passed the check of step 1. If the check or the restore ever reported `end of file` or `could not uncompress`, the copy is damaged: do not reset, because the database may be the only good copy left.
+This command resets only if the copy is still the one checked in step 1. If it reports an error, or the copy has no saved checksum, do not run `just reset` on its own:
+
+```sh
+shasum -a 256 -c myjcard-YYYYMMDDTHHMMSSZ.dump.sha256 && just reset
+```
+
+Then run the restore command again.
 
 ## Development
 
-Requirements: `git`, [`just`](https://just.systems), [`pre-commit`](https://pre-commit.com) and Docker with Compose v2.
+Requirements: `git`, `jq`, [`just`](https://just.systems), [`pre-commit`](https://pre-commit.com) and Docker with Compose v2.
 
 | Recipe | Does |
 |--------|------|
@@ -111,7 +122,7 @@ Requirements: `git`, [`just`](https://just.systems), [`pre-commit`](https://pre-
 | `just reset` | Deletes the volume and starts again from scratch |
 | `just psql [role]` | `psql` inside the container, as `myjcard_app` by default |
 | `just logs` | Follows the database logs |
-| `just check` | `gitleaks`, `sqlfluff` and the comment and private file checks of `myjcard-ci` through `pre-commit`, image build and `tests/privileges.sh` |
+| `just check` | `gitleaks`, `sqlfluff` and the comment and private file checks of `myjcard-ci` through `pre-commit`, `tests/release.sh`, image build and `tests/privileges.sh` |
 | `just test` | Image build and `tests/privileges.sh` only |
 | `just hooks` | Installs the `pre-commit` and `commit-msg` git hooks |
 
