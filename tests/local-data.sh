@@ -10,6 +10,7 @@ real_docker="$(command -v docker)"
 passed=0
 failed=0
 export COMPOSE_PROJECT_NAME="$project" TEST_PROJECT="$project" REAL_DOCKER="$real_docker" GUARD_FILE="$bin/refused"
+export UNREACHABLE_FILE="$bin/unreachable"
 
 cleanup() {
   "$real_docker" rm -fv "$project-postgres-1" >/dev/null 2>&1 || true
@@ -33,10 +34,17 @@ refuse() {
 grep -Fxq "name: $TEST_PROJECT" compose.dev.yaml || refuse "compose.dev.yaml does not name the test project"
 name="$("$REAL_DOCKER" compose -f compose.dev.yaml config --format json | jq -r .name)" || refuse "no Compose project"
 [ "$name" = "$TEST_PROJECT" ] || refuse "the Compose project is $name"
+[ ! -e "$UNREACHABLE_FILE" ] || { echo "injected: docker is unreachable" >&2; exit 1; }
+if [ -n "${HOOK_ON:-}" ] && [[ "$*" == *"$HOOK_ON"* ]]; then bash -euo pipefail -c "$HOOK" </dev/null; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then
   if [ "$FAIL_ON" = pg_dump ]; then "$REAL_DOCKER" "$@" | head -c 3000; fi
   [ -z "${SIGNAL_ON_FAIL:-}" ] || kill -s "$SIGNAL_ON_FAIL" "$PPID"
   echo "injected failure" >&2
+  exit 1
+fi
+if [ -n "${LOSE_ANSWER_OF:-}" ] && [[ "$*" == *"$LOSE_ANSWER_OF"* ]]; then
+  "$REAL_DOCKER" "$@"
+  echo "injected: the answer was lost" >&2
   exit 1
 fi
 exec "$REAL_DOCKER" "$@"
@@ -114,7 +122,13 @@ readme_command() {
 
 backup() { readme_command "just backup"; }
 restore() { readme_command "just restore myjcard-YYYYMMDDTHHMMSSZ.dump" "$1"; }
-reset_with() { readme_command "just reset myjcard-YYYYMMDDTHHMMSSZ.dump" "$1"; }
+reset_as_written() { readme_command "just reset"; }
+start_again_from() {
+  local block
+  block="$(awk '/^copy=/ {inside = 1} /^```$/ {inside = 0} inside' "$repo_root/README.md")"
+  [ -n "$block" ] || { printf 'not in the README'; return 1; }
+  PATH="$bin:$PATH" bash -euo pipefail -c "${block//myjcard-YYYYMMDDTHHMMSSZ.dump/$1}" </dev/null
+}
 recipe() { PATH="$bin:$PATH" just "$@" </dev/null; }
 
 sql() {
@@ -150,7 +164,8 @@ permissions_are_private() {
 refused_everywhere() {
   local name="$1" damaged="$2" pattern="$3"
   expect_refusal "wp007_restore_refuses_$name" "$pattern" restore "$damaged"
-  expect_refusal "wp007_reset_refuses_$name" "$pattern" reset_with "$damaged"
+  expect_refusal "wp007_reset_does_not_take_$name" "just reset makes its own copy" recipe reset "$damaged"
+  expect_refusal "wp007_starting_again_refuses_$name" "$pattern" start_again_from "$damaged"
   expect_value "wp007_data_survives_$name" 42 data
 }
 
@@ -159,6 +174,97 @@ failed_backup() {
   shift
   expect_refusal "wp007_backup_fails_$name" "saved no copy" "$@"
   expect_value "wp007_backup_leaves_no_file_$name" "$files_before" files
+}
+
+failed_reset() {
+  local name="$1" pattern="$2" output
+  shift 2
+  if output="$("$@" 2>&1)"; then
+    fail "wp007_reset_fails_$name" "succeeded: $output"
+  elif grep -q "$pattern" <<<"$output" && grep -q "nothing was deleted" <<<"$output"; then
+    pass "wp007_reset_fails_$name"
+  else
+    fail "wp007_reset_fails_$name" "$output"
+  fi
+  stop_if_refused
+  expect_value "wp007_reset_keeps_the_volume_$name" "$volume" volume_created
+}
+
+while_connected() {
+  local status=0 holder
+  sql myjcard_app MYJCARD_APP_PASSWORD "SELECT pg_sleep(60)" >/dev/null 2>&1 &
+  holder=$!
+  wait_until 1 sessions_of_app
+  "$@" || status=$?
+  as_superuser "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity WHERE usename = 'myjcard_app'" >/dev/null
+  wait "$holder" || true
+  return "$status"
+}
+
+sessions_of_app() { as_superuser "SELECT count(*) FROM pg_stat_activity WHERE usename = 'myjcard_app'"; }
+restore_sessions() { as_superuser "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'myjcard_restore'"; }
+waiting_restores() {
+  as_superuser "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'myjcard_restore' AND wait_event_type = 'Lock'"
+}
+readers() { as_superuser "SELECT count(*) FROM pg_stat_activity WHERE usename = 'myjcard_owner' AND query LIKE '%pg_sleep%'"; }
+
+wait_until() {
+  local expected="$1" attempt
+  shift
+  for attempt in $(seq 1 60); do
+    [ "$("$@")" != "$expected" ] || return 0
+    sleep 0.25
+  done
+  printf 'still not %s after %s attempts: %s\n' "$expected" "$attempt" "$*" >&2
+  return 1
+}
+
+start_restore_in_its_own_group() {
+  set -m
+  PATH="$bin:$PATH" just restore "$copy" >"$bin/restore-output" 2>&1 </dev/null &
+  restore_group=$!
+  set +m
+}
+
+interrupt_restore() {
+  kill -INT -- "-$restore_group" 2>/dev/null || true
+  wait "$restore_group" || true
+}
+
+reader='"$REAL_DOCKER" compose -f compose.dev.yaml exec -T postgres bash -c "PGPASSWORD=\$MYJCARD_OWNER_PASSWORD \
+  psql -X -q -h /var/run/postgresql -U myjcard_owner -d myjcard \
+  -c \"BEGIN; TABLE app.kept; SELECT pg_sleep(12); COMMIT\"" >/dev/null 2>&1 & sleep 1.5'
+
+interrupted_while_waiting_for_a_lock() {
+  HOOK_ON=pg_restore HOOK="$reader" start_restore_in_its_own_group
+  wait_until 1 waiting_restores || return 1
+  interrupt_restore
+  grep -q 'the restore failed and changed nothing' "$bin/restore-output" || { cat "$bin/restore-output"; return 1; }
+  [ "$(restore_sessions)" = 0 ] || { printf 'the restore is still in the server'; return 1; }
+  [ "$(readers)" = 1 ] || { printf 'the lock was released too early to prove anything'; return 1; }
+  wait_until 0 readers || return 1
+  sleep 1
+  [ "$(data)" = 7 ] || { printf 'the data changed: %s' "$(data)"; return 1; }
+}
+
+message_matches_what_happened() {
+  local delay="$1" marks output
+  as_owner "UPDATE app.big SET mark = 'new'"
+  rm -f "$bin/restoring"
+  HOOK_ON=pg_restore HOOK=": >'$bin/restoring'" start_restore_in_its_own_group
+  until [ -e "$bin/restoring" ]; do sleep 0.05; done
+  sleep "$delay"
+  interrupt_restore
+  [ "$(restore_sessions)" = 0 ] || { printf 'the restore is still in the server'; return 1; }
+  sleep 1
+  marks="$(as_owner "SELECT string_agg(DISTINCT mark, ',') FROM app.big")"
+  output="$(<"$bin/restore-output")"
+  case "$marks:$output" in
+    new:*"changed nothing"*) echo unchanged >>"$bin/outcomes" ;;
+    old:*"had already finished"*) echo finished-before-the-interruption >>"$bin/outcomes" ;;
+    old:) echo completed >>"$bin/outcomes" ;;
+    *) printf '%s after %s s: %s' "$marks" "$delay" "$output"; return 1 ;;
+  esac
 }
 
 guard_stops() {
@@ -199,7 +305,7 @@ expect_value wp007_backup_keeps_the_data 42 data
 
 cp "$copy" altered.dump
 sed "s/$copy/altered.dump/" "$copy.sha256" >altered.dump.sha256
-expect_ok wp007_changed_copy_precondition_accepted_before scripts/local-data.sh allow-reset altered.dump
+expect_ok wp007_changed_copy_precondition_accepted_before restore altered.dump
 change_one_byte altered.dump 13
 refused_everywhere a_changed_byte altered.dump "is not the copy that just backup checked"
 size="$(wc -c <"$copy")"
@@ -213,9 +319,8 @@ refused_everywhere an_empty_checksum unchecked.dump "is not the copy that just b
 cp "$copy.sha256" unchecked.dump.sha256
 refused_everywhere the_checksum_of_another_copy unchecked.dump "is not the copy that just backup checked"
 refused_everywhere a_missing_copy absent.dump "there is no copy named"
-expect_refusal wp007_reset_without_arguments_deletes_nothing "nothing was deleted" recipe reset
-expect_refusal wp007_reset_with_an_empty_argument_deletes_nothing "nothing was deleted" recipe reset ""
-expect_value wp007_data_survives_a_reset_without_arguments 42 data
+expect_refusal wp007_reset_does_not_take_an_intact_copy "just reset makes its own copy" recipe reset "$copy"
+expect_value wp007_data_survives_a_reset_with_a_copy 42 data
 expect_value wp007_refused_resets_keep_the_volume "$volume" volume_created
 
 files_before="$(files)"
@@ -236,30 +341,87 @@ as_owner "SET search_path = app; CREATE TABLE limits (top int); INSERT INTO limi
   CREATE FUNCTION below(int) RETURNS boolean LANGUAGE sql AS 'SELECT \$1 < max(top) FROM limits';
   CREATE TABLE checked (id int CHECK (app.below(id))); INSERT INTO checked VALUES (1)"
 failed_backup when_the_copy_cannot_be_restored backup
+failed_reset when_the_copy_cannot_be_restored "saved no copy" reset_as_written
 expect_value wp007_unrestorable_copy_leaves_no_temporary_database myjcard,postgres,template0,template1 databases
 expect_value wp007_failed_backups_keep_the_data 42 data
 as_owner "DROP TABLE app.checked; DROP FUNCTION app.below(int); DROP TABLE app.limits"
+
+as_superuser "CREATE ROLE helper; GRANT USAGE ON SCHEMA app TO helper; CREATE ROLE unused"
+expect_refusal wp007_backup_names_the_roles_a_new_database_lacks "does not have: helper$" backup
+expect_value wp007_backup_leaves_no_file_when_a_role_is_missing "$files_before" files
+failed_reset when_a_role_is_missing "does not have: helper$" reset_as_written
+as_superuser "REVOKE USAGE ON SCHEMA app FROM helper; DROP ROLE helper, unused"
+
+"$real_docker" exec -u 0:0 "$project-postgres-1" bash -c \
+  'printf "#!/bin/sh\\necho Avail\\necho 200000000\\n" >/usr/local/sbin/df; chmod 0755 /usr/local/sbin/df'
+expect_refusal wp007_backup_stops_without_room_for_the_trial "needs [0-9]* MB free in the database volume, which has 190 MB" \
+  env FAIL_ON=createdb PATH="$bin:$PATH" just backup
+expect_value wp007_backup_leaves_no_file_without_room "$files_before" files
+failed_reset without_room_for_the_trial "MB free in the database volume" reset_as_written
+"$real_docker" exec -u 0:0 "$project-postgres-1" rm /usr/local/sbin/df
+
+expect_refusal wp007_backup_notices_a_copy_that_changes_during_the_trial "changed during the backup" \
+  env HOOK_ON=pg_restore HOOK='printf x >>"$(ls ./*.partial)"' PATH="$bin:$PATH" just backup
+expect_value wp007_backup_leaves_no_file_when_the_copy_changes "$files_before" files
 
 as_superuser "CREATE DATABASE myjcard_backup_check"
 expect_ok wp007_backup_replaces_a_leftover_temporary_database env PATH="$bin:$PATH" just backup
 expect_value wp007_leftover_temporary_database_is_gone myjcard,postgres,template0,template1 databases
 
 as_owner "UPDATE app.kept SET id = 7"
+expect_refusal wp007_restore_refuses_while_another_session_is_connected "stop the API.*myjcard_app" while_connected restore "$copy"
+expect_value wp007_refused_restore_changes_nothing 7 data
+failed_reset while_another_session_is_connected "stop the API.*myjcard_app" while_connected reset_as_written
+expect_ok wp007_interrupted_restore_waiting_for_a_lock_changes_nothing interrupted_while_waiting_for_a_lock
+expect_refusal wp007_restore_admits_when_the_outcome_is_unknown "may have finished in the server; check the data" \
+  env HOOK_ON=pg_restore HOOK=': >"$UNREACHABLE_FILE"' FAIL_ON=pg_restore PATH="$bin:$PATH" just restore "$copy"
+rm "$UNREACHABLE_FILE"
+expect_refusal wp007_restore_says_when_it_had_already_finished "had already finished: the database now holds the copy" \
+  env LOSE_ANSWER_OF=pg_restore PATH="$bin:$PATH" just restore "$copy"
+expect_value wp007_that_restore_had_really_finished 42 data
+as_owner "UPDATE app.kept SET id = 7"
 expect_ok wp007_restore_runs_as_written restore "$copy"
 expect_value wp007_restore_recovers_the_data 42 data
 as_owner "UPDATE app.kept SET id = 7; CREATE TABLE app.later (id int)"
 expect_refusal wp007_restore_fails_with_later_objects "other objects depend on it" restore "$copy"
+expect_refusal wp007_failed_restore_says_that_nothing_changed "failed and changed nothing" restore "$copy"
 expect_value wp007_failed_restore_changes_nothing 7 data
-expect_ok wp007_reset_with_an_intact_copy_runs_as_written reset_with "$copy"
-expect_value wp007_reset_deletes_the_data 0 app_tables
-expect_ok wp007_restore_after_the_reset_runs_as_written restore "$copy"
-expect_value wp007_restore_after_the_reset_recovers_the_data 42 data
 
+writer='"$REAL_DOCKER" compose -f compose.dev.yaml exec -T postgres bash -c "PGPASSWORD=\$MYJCARD_OWNER_PASSWORD \
+  psql -X -q -h /var/run/postgresql -U myjcard_owner -d myjcard -c \"INSERT INTO app.later VALUES (1)\""'
+failed_reset when_data_is_written_during_the_backup "changed during the backup" \
+  env HOOK_ON=pg_dump HOOK="$writer" PATH="$bin:$PATH" just reset
+failed_reset halfway_through_its_backup "saved no copy" env FAIL_ON=pg_dump PATH="$bin:$PATH" just reset
+if fresh="$(reset_as_written 2>"$bin/reset-errors" | grep '^myjcard-.*\.dump$')"; then
+  pass wp007_reset_prints_the_name_of_its_fresh_copy
+else
+  fail wp007_reset_prints_the_name_of_its_fresh_copy "$(<"$bin/reset-errors")"
+  exit 1
+fi
+expect_value wp007_reset_deletes_the_data 0 app_tables
+expect_ok wp007_fresh_copy_restores_as_written restore "$fresh"
+expect_value wp007_fresh_copy_holds_the_latest_data 7,1 as_owner \
+  "SELECT (SELECT id FROM app.kept) || ',' || (SELECT count(*) FROM app.later)"
+expect_ok wp007_reset_before_an_older_copy recipe reset
+expect_ok wp007_restore_of_the_older_copy restore "$copy"
+expect_value wp007_older_copy_recovers_its_data 42 data
+
+as_owner "CREATE TABLE app.big AS SELECT g AS id, 'old' AS mark, repeat('x', 100) AS pad FROM generate_series(1, 300000) AS g"
+small_copy="$copy"
+sleep 1
+copy="$(backup 2>/dev/null)"
+for delay in 0 0.02 0.04 0.06 0.08 0.1 0.15 0.2 0.3 0.6; do
+  expect_ok "wp007_message_is_true_when_interrupted_after_${delay//./_}_s_of_restoring" message_matches_what_happened "$delay"
+done
+printf '     outcomes: %s\n' "$(sort "$bin/outcomes" | uniq -c | tr -s ' \n' ' ')"
+copy="$small_copy"
+
+volume="$(volume_created)"
 "$real_docker" stop "$project-postgres-1" >/dev/null
 files_before="$(files)"
 failed_backup when_the_database_is_stopped backup
-expect_ok wp007_reset_with_a_copy_works_when_the_database_is_down reset_with "$copy"
-expect_ok wp007_restore_works_after_that_reset restore "$copy"
+failed_reset when_the_database_is_stopped "nothing was deleted" reset_as_written
+expect_ok wp007_starting_again_works_when_the_database_is_down start_again_from "$copy"
 expect_value wp007_data_recovered_after_the_database_was_down 42 data
 expect_ok wp007_reset_with_explicit_confirmation recipe reset delete-local-data
 expect_value wp007_confirmed_reset_deletes_the_data 0 app_tables
