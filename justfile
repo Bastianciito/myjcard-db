@@ -33,10 +33,13 @@ down: (_require "docker")
 backup: (_require "docker")
     @scripts/local-data.sh backup
 
+verify $copy:
+    @scripts/local-data.sh verify "$copy"
+
 restore $copy: (_require "docker")
     @scripts/local-data.sh restore "$copy"
 
-reset copy="": (_allow_reset copy) _wipe up
+reset confirmation="": (_before_reset confirmation) _wipe up
 
 psql $role="myjcard_app": (_require "docker")
     @[[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup|metrics))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
@@ -45,8 +48,8 @@ psql $role="myjcard_app": (_require "docker")
 logs: (_require "docker")
     {{ compose }} logs --follow postgres
 
-_allow_reset $copy:
-    @scripts/local-data.sh allow-reset "$copy"
+_before_reset $confirmation: (_require "docker")
+    @scripts/local-data.sh before-reset "$confirmation"
 
 _wipe: (_require "docker")
     {{ compose }} down --volumes

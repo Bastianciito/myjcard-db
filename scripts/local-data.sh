@@ -6,6 +6,10 @@ disposable=delete-local-data
 partial=""
 unpublished_checksum=""
 check_database_in_use=""
+restore_target="dbname=myjcard application_name=myjcard_restore"
+schema_before=""
+image_roles="'postgres', 'myjcard_owner', 'myjcard_app', 'myjcard_ro', 'myjcard_backup', 'myjcard_metrics'"
+largest_wal_bytes=1073741824
 
 fail() {
   printf 'error: %s\n' "$1" >&2
@@ -18,6 +22,44 @@ in_postgres() {
 
 as_superuser() {
   in_postgres 'PGOPTIONS="-c client_min_messages=warning" PGHOST=/var/run/postgresql PGUSER=postgres PGPASSWORD="$POSTGRES_PASSWORD" exec "$@"' _ "$@"
+}
+
+query() {
+  as_superuser psql -X -q -w -tA -v ON_ERROR_STOP=1 -d "$1" -c "$2" </dev/null
+}
+
+require_no_sessions() {
+  local attempt sessions
+  for attempt in 1 2 3 4 5; do
+    sessions="$(query postgres "SELECT string_agg(DISTINCT usename, ', ') FROM pg_stat_activity
+      WHERE datname = 'myjcard' AND backend_type = 'client backend'")"
+    [[ -n "$sessions" ]] || return 0
+    ((attempt == 5)) || sleep 1
+  done
+  fail "stop the API and any other client first; connected to myjcard: $sessions"
+}
+
+written_rows() {
+  query postgres "SELECT tup_inserted + tup_updated + tup_deleted FROM pg_stat_database WHERE datname = 'myjcard'"
+}
+
+require_free_space() {
+  local size free needed
+  size="$(query postgres "SELECT pg_database_size('myjcard')")"
+  free="$(in_postgres 'df --output=avail -B1 "$PGDATA" | tail -n 1' </dev/null)"
+  needed=$((size + (size < largest_wal_bytes ? size : largest_wal_bytes) + 268435456))
+  ((free >= needed)) ||
+    fail "the trial restore needs $((needed / 1048576)) MB free in the database volume, which has $((free / 1048576)) MB"
+}
+
+require_restorable_elsewhere() {
+  local roles
+  roles="$(query postgres "SELECT string_agg(DISTINCT rolname, ', ') FROM pg_shdepend
+    JOIN pg_roles ON pg_roles.oid = refobjid
+    WHERE refclassid = 'pg_authid'::regclass AND rolname NOT IN ($image_roles)
+      AND dbid = (SELECT oid FROM pg_database WHERE datname = '$check_database')")"
+  [[ -z "$roles" ]] || fail "the copy needs roles that a new database does not have: $roles"
+  [[ -n "$(query "$check_database" "SELECT to_regnamespace('app')")" ]] || fail "the copy has no schema app"
 }
 
 checksum_line() {
@@ -54,6 +96,7 @@ backup() {
   trap discard_unfinished_backup EXIT
   trap 'exit 130' HUP INT TERM
   [[ ! -e "$copy" && ! -e "$copy.sha256" ]] || fail "$copy already exists"
+  require_free_space
   : >"$copy.partial"
   partial="$copy.partial"
   in_postgres 'PGPASSWORD="$MYJCARD_BACKUP_PASSWORD" exec pg_dump -w -Fc -h /var/run/postgresql -U myjcard_backup -d myjcard' \
@@ -63,6 +106,7 @@ backup() {
   drop_check_database
   as_superuser createdb -w -T template0 "$check_database" </dev/null
   as_superuser pg_restore -w --single-transaction --exit-on-error -d "$check_database" <"$partial"
+  require_restorable_elsewhere
   drop_check_database
   check_database_in_use=""
   [[ "$(checksum_line "$partial" "$copy")" == "$checksum" ]] || fail "$partial changed during the backup"
@@ -82,23 +126,77 @@ verify() {
     fail "$copy is not the copy that just backup checked"
 }
 
-restore() {
-  verify "$1"
-  as_superuser pg_restore -w --clean --if-exists --single-transaction --exit-on-error -d myjcard <"$1" ||
-    fail "the restore failed and changed nothing"
+schema_id() {
+  query myjcard "SELECT to_regnamespace('app')::oid"
 }
 
-allow_reset() {
+end_restore_in_server() {
+  in_postgres '
+    for process in /proc/[0-9]*; do
+      { mapfile -d "" -t arguments <"$process/cmdline"; } 2>/dev/null || continue
+      for argument in "${arguments[@]}"; do
+        if [[ "$argument" == "$1" && "${process##*/}" != "$$" ]]; then
+          kill -KILL "${process##*/}" 2>/dev/null || true
+        fi
+      done
+    done' _ "$restore_target" </dev/null &&
+    query postgres "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity
+      WHERE application_name = 'myjcard_restore'" >/dev/null &&
+    [[ "$(query postgres "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'myjcard_restore'")" == 0 ]]
+}
+
+report_unfinished_restore() {
+  local status=$? schema_after=""
+  trap - EXIT
+  trap '' HUP INT TERM
+  [[ $status != 0 ]] || exit 0
+  if end_restore_in_server; then
+    schema_after="$(schema_id)" || schema_after=""
+  fi
+  if [[ -z "$schema_after" ]]; then
+    printf 'error: the restore may have finished in the server; check the data before you go on\n' >&2
+  elif [[ "$schema_after" == "$schema_before" ]]; then
+    printf 'error: the restore failed and changed nothing\n' >&2
+  else
+    printf 'error: the restore was cut off, but it had already finished: the database now holds the copy\n' >&2
+  fi
+  exit "$status"
+}
+
+restore() {
+  verify "$1"
+  require_no_sessions
+  schema_before="$(schema_id)"
+  [[ -n "$schema_before" ]] || fail "myjcard has no schema app, so this image did not create it"
+  trap report_unfinished_restore EXIT
+  trap 'exit 130' HUP INT TERM
+  as_superuser pg_restore -w --clean --if-exists --single-transaction --exit-on-error -d "$restore_target" <"$1"
+}
+
+report_refused_reset() {
+  local status=$?
+  [[ $status == 0 ]] || printf 'error: nothing was deleted\n' >&2
+}
+
+before_reset() {
+  local written
   case "$1" in
-    "") fail "nothing was deleted; run just reset COPY, or just reset $disposable if you do not need the local data" ;;
-    "$disposable") ;;
-    *) verify "$1" ;;
+    "$disposable") return ;;
+    "") ;;
+    *) fail "nothing was deleted; just reset makes its own copy, or use just reset $disposable to delete without one" ;;
   esac
+  trap report_refused_reset EXIT
+  require_no_sessions
+  written="$(written_rows)"
+  (backup)
+  require_no_sessions
+  [[ "$(written_rows)" == "$written" ]] || fail "the database changed during the backup; try again"
 }
 
 case "${1:-}" in
   backup) backup ;;
+  verify) verify "${2:?usage: scripts/local-data.sh verify COPY}" ;;
   restore) restore "${2:?usage: scripts/local-data.sh restore COPY}" ;;
-  allow-reset) allow_reset "${2-}" ;;
-  *) fail "usage: scripts/local-data.sh backup | restore COPY | allow-reset [COPY | $disposable]" ;;
+  before-reset) before_reset "${2-}" ;;
+  *) fail "usage: scripts/local-data.sh backup | verify COPY | restore COPY | before-reset [$disposable]" ;;
 esac
