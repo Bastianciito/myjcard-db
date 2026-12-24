@@ -84,10 +84,15 @@ copy=myjcard-YYYYMMDDTHHMMSSZ.dump
 just verify "$copy" && just reset delete-local-data && just restore "$copy"
 ```
 
-If one of these commands is killed by force (`kill -9`, a crash of the computer):
+If one of these commands is killed by force (`kill -9`, a crash of the computer), or says that something may be unfinished:
 
 - **`just backup` or `just reset`** can leave a `myjcard-*.dump.partial` file, which holds your data. Delete it with `rm myjcard-*.dump.partial`. The next backup removes the temporary database.
 - **`just restore`** can still finish inside the server without telling you. Run `docker compose -f compose.dev.yaml restart` to end it, and then check the data: it is either as before or the copy, never a mix.
+- **`just reset`** blocks new connections just before it deletes. Once the deletion starts, Ctrl-C no longer stops it; run `just up` afterwards. After a forced kill, the block can stay behind: run `just up`. If the database is empty, the deletion had finished: restore the new copy. If you get `not currently accepting connections`, nothing was deleted, and this allows connections again:
+
+```sh
+docker compose -f compose.dev.yaml exec -T postgres bash -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -h /var/run/postgresql -U postgres -c "ALTER DATABASE myjcard ALLOW_CONNECTIONS true"'
+```
 
 ## Updating an existing local database
 
