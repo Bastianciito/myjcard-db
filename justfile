@@ -22,6 +22,7 @@ build: (_require "docker")
 
 test: build
     tests/privileges.sh {{ test_image }}
+    tests/local-data.sh {{ test_image }}
 
 up: _env (_require "docker")
     {{ compose }} up -d --wait --build
@@ -29,7 +30,13 @@ up: _env (_require "docker")
 down: (_require "docker")
     {{ compose }} down
 
-reset: _wipe up
+backup: (_require "docker")
+    @scripts/local-data.sh backup
+
+restore $copy: (_require "docker")
+    @scripts/local-data.sh restore "$copy"
+
+reset copy="": (_allow_reset copy) _wipe up
 
 psql $role="myjcard_app": (_require "docker")
     @[[ "$role" =~ ^(postgres|myjcard_(owner|app|ro|backup|metrics))$ ]] || { echo "unknown role: $role" >&2; exit 1; }
@@ -37,6 +44,9 @@ psql $role="myjcard_app": (_require "docker")
 
 logs: (_require "docker")
     {{ compose }} logs --follow postgres
+
+_allow_reset $copy:
+    @scripts/local-data.sh allow-reset "$copy"
 
 _wipe: (_require "docker")
     {{ compose }} down --volumes
