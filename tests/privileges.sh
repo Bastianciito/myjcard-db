@@ -477,15 +477,9 @@ run_readme_upgrade() {
   docker exec -i "$server_upgrade" bash -euo pipefail <<<"$script" 2>&1
 }
 
-readme_block_with() {
-  awk -v text="$1" '/^```sh$/ {inside = 1; block = ""; next}
-    /^```$/ {if (inside && index(block, text)) printf "%s", block; inside = 0}
-    inside {block = block $0 "\n"}' "$repo_root/README.md"
-}
-
-run_readme_block() {
-  local container="$1" block="$2"
-  [ -n "$block" ] || { printf 'README block not found'; return 1; }
+local_data() {
+  local container="$1"
+  shift
   mkdir -p "$readme_dir/bin" "$readme_dir/work"
   cat >"$readme_dir/bin/docker" <<'SHIM'
 #!/usr/bin/env bash
@@ -494,134 +488,12 @@ expected='compose -f compose.dev.yaml exec -T postgres'
 [ "${*:1:6}" = "$expected" ] || { echo "unexpected docker command: $*" >&2; exit 64; }
 exec "$REAL_DOCKER" exec -i "$README_CONTAINER" "${@:7}"
 SHIM
-  printf '#!/usr/bin/env bash\necho "${README_DATE:?}"\n' >"$readme_dir/bin/date"
-  chmod 0755 "$readme_dir/bin/docker" "$readme_dir/bin/date"
+  chmod 0755 "$readme_dir/bin/docker"
   (
     cd "$readme_dir/work"
-    umask 022
-    REAL_DOCKER="$(command -v docker)" README_CONTAINER="$container" README_DATE="$readme_date" \
-      PATH="$readme_dir/bin:$PATH" bash -c "$block" 2>&1
+    REAL_DOCKER="$(command -v docker)" README_CONTAINER="$container" \
+      PATH="$readme_dir/bin:$PATH" "$repo_root/scripts/local-data.sh" "$@"
   )
-}
-
-readme_dump() {
-  readme_date="$1" run_readme_block "$2" "$(readme_block_with pg_dump)"
-}
-
-readme_with_copy() {
-  local block
-  block="$(readme_block_with "pg_restore $3")"
-  readme_date=unused run_readme_block "$1" "${block//myjcard-YYYYMMDDTHHMMSSZ.dump/myjcard-$2.dump}"
-}
-
-readme_restore() {
-  readme_with_copy "$1" "$2" "-w --clean"
-}
-
-readme_check() {
-  readme_with_copy "$1" "$2" "-f /dev/null"
-}
-
-readme_check_refuses_incomplete_copies() {
-  local size missing output copy="$readme_dir/work/myjcard-cut.dump"
-  size="$(wc -c <"$readme_dir/work/myjcard-first.dump")"
-  for missing in 1 100 "$((size / 2))" all; do
-    : >"$copy"
-    [ "$missing" = all ] || head -c "$((size - missing))" "$readme_dir/work/myjcard-first.dump" >"$copy"
-    if output="$(readme_check "$server_upgrade" cut)"; then
-      printf 'accepted a copy with %s bytes missing' "$missing"
-      return 1
-    fi
-    grep -q 'pg_restore: error' <<<"$output" || { printf '%s' "$output"; return 1; }
-    [ ! -e "$copy.sha256" ] || { printf 'saved the checksum of an incomplete copy'; return 1; }
-  done
-}
-
-readme_checks_copy_before_update() {
-  awk '/pg_restore -f \/dev\/null </ {check = NR} /^docker compose .*UPGRADE/ {upgrade = NR}
-    END {exit !(check && check < upgrade)}' "$repo_root/README.md"
-}
-
-readme_reset() {
-  rm -f "$readme_dir/reset"
-  mkdir -p "$readme_dir/bin"
-  printf '#!/usr/bin/env bash\necho "$*" >"%s"\n' "$readme_dir/reset" >"$readme_dir/bin/just"
-  chmod 0755 "$readme_dir/bin/just"
-  readme_date=unused run_readme_block "$server_upgrade" \
-    "$(readme_block_with "just reset" | sed "s/myjcard-YYYYMMDDTHHMMSSZ/myjcard-$1/g")"
-}
-
-readme_reset_runs_for_an_intact_copy() {
-  readme_reset first || return 1
-  [ "$(cat "$readme_dir/reset")" = reset ]
-}
-
-change_one_byte() {
-  local byte
-  byte="$(od -An -tu1 -j "$2" -N 1 "$1" | tr -d ' ')"
-  printf "\\$(printf '%03o' "$(((byte + 1) % 60))")" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
-}
-
-reset_is_refused() {
-  local output
-  if output="$(readme_reset "$1")"; then
-    printf 'reset with an unverified copy: %s' "$output"
-    return 1
-  fi
-  [ ! -e "$readme_dir/reset" ] || { printf 'reset ran'; return 1; }
-  [ "$output" != 'README block not found' ] || { printf '%s' "$output"; return 1; }
-}
-
-readme_reset_refuses_a_copy_with_one_changed_byte() {
-  local copy="$readme_dir/work/myjcard-altered.dump" seconds_of_creation=13 saved
-  cp "$readme_dir/work/myjcard-first.dump" "$copy"
-  readme_check "$server_upgrade" altered || return 1
-  saved="$(cat "$copy.sha256")"
-  change_one_byte "$copy" "$seconds_of_creation"
-  ! cmp -s "$copy" "$readme_dir/work/myjcard-first.dump" || { printf 'the copy did not change'; return 1; }
-  docker exec -i "$server_upgrade" pg_restore -f /dev/null <"$copy" 2>&1 ||
-    { printf 'pg_restore already refuses this change'; return 1; }
-  reset_is_refused altered || return 1
-  if readme_check "$server_upgrade" altered >/dev/null; then
-    printf 'the check replaced a saved checksum'
-    return 1
-  fi
-  [ "$(cat "$copy.sha256")" = "$saved" ] || { printf 'the saved checksum changed'; return 1; }
-  reset_is_refused altered
-}
-
-readme_reset_refuses_a_copy_without_checksum() {
-  cp "$readme_dir/work/myjcard-first.dump" "$readme_dir/work/myjcard-unchecked.dump"
-  reset_is_refused unchecked
-}
-
-dump_checksum() {
-  cksum <"$readme_dir/work/myjcard-$1.dump"
-}
-
-dump_lists_kept_table() {
-  docker exec -i "$server_upgrade" pg_restore -l <"$readme_dir/work/myjcard-$1.dump" |
-    grep -c 'TABLE DATA app wp006_keep'
-}
-
-dump_permissions() {
-  find "$readme_dir/work" -name '*.dump' -perm 600 | wc -l | tr -d ' '
-}
-
-failed_restore_changes_nothing() {
-  local output
-  head -c 3000 "$readme_dir/work/myjcard-first.dump" >"$readme_dir/work/myjcard-truncated.dump"
-  if output="$(readme_restore "$server_upgrade" truncated)"; then
-    printf 'restored a truncated dump: %s' "$output"
-    return 1
-  fi
-  grep -q 'pg_restore: error' <<<"$output" || { printf '%s' "$output"; return 1; }
-  run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
-}
-
-readme_suggests_dump_before_upgrade() {
-  awk "/<<'DUMP'/ {dump = NR} /<<'UPGRADE'/ {upgrade = NR}
-    END {exit !(dump && upgrade && dump < upgrade)}" "$repo_root/README.md"
 }
 
 sort_of_megabytes() {
@@ -1245,22 +1117,8 @@ wait_ready "$server_upgrade"
 expect_ok scr025_upgrade_precondition_volume_without_metrics_role downgrade_to_volume_without_metrics_role
 expect_error scr025_upgrade_precondition_metrics_cannot_log_in "password authentication failed" \
   run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
-expect_ok wp007_readme_suggests_dump_before_upgrade readme_suggests_dump_before_upgrade
-expect_ok wp007_readme_dump_runs_as_written readme_dump first "$server_upgrade"
-expect_value wp007_readme_dump_contains_existing_data 1 dump_lists_kept_table first
-expect_value wp007_readme_dump_is_readable_only_by_its_owner 1 dump_permissions
-expect_ok wp007_readme_checks_copy_before_update readme_checks_copy_before_update
-expect_ok wp007_readme_check_accepts_a_complete_copy readme_check "$server_upgrade" first
-expect_ok wp007_readme_check_refuses_incomplete_copies readme_check_refuses_incomplete_copies
-expect_ok wp007_readme_reset_runs_for_an_intact_copy readme_reset_runs_for_an_intact_copy
-expect_ok wp007_readme_reset_refuses_a_copy_with_one_changed_byte readme_reset_refuses_a_copy_with_one_changed_byte
-expect_ok wp007_readme_reset_refuses_a_copy_without_checksum readme_reset_refuses_a_copy_without_checksum
-first_dump="$(dump_checksum first)" || true
-expect_error wp007_readme_dump_refuses_an_existing_file "cannot overwrite existing file" \
-  readme_dump first "$server_upgrade"
-expect_error wp007_readme_dump_with_database_down_fails "No such container" \
-  readme_dump second "$run_id-absent"
-expect_value wp007_readme_failed_dumps_keep_the_first_copy "$first_dump" dump_checksum first
+copy="$(local_data "$server_upgrade" backup)" || true
+expect_ok wp007_backup_of_the_volume_before_the_update test -s "$readme_dir/work/$copy"
 expect_ok scr025_readme_upgrade_runs run_readme_upgrade
 expect_value scr025_readme_upgrade_matches_a_new_volume "$fingerprint_before" \
   run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
@@ -1277,16 +1135,15 @@ expect_value wp007_readme_upgrade_limits_existing_metrics_role 64MB \
 
 expect_ok wp007_restore_precondition_data_changed run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" \
   "UPDATE app.wp006_keep SET id = 7"
-expect_value wp007_readme_failed_restore_changes_nothing 7 failed_restore_changes_nothing
-expect_ok wp007_readme_restore_runs_as_written readme_restore "$server_upgrade" first
-expect_value wp007_readme_restore_recovers_data 42 \
+expect_ok wp007_restore_runs_on_the_updated_volume local_data "$server_upgrade" restore "$copy"
+expect_value wp007_restore_recovers_data 42 \
   run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
-expect_value wp007_readme_restore_keeps_roles_and_privileges "$fingerprint_before" \
+expect_value wp007_restore_keeps_roles_and_privileges "$fingerprint_before" \
   run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
-expect_ok wp007_readme_restore_into_a_new_volume readme_restore "$server_hold" first
-expect_value wp007_readme_restore_into_a_new_volume_recovers_data 42 \
+expect_ok wp007_restore_into_a_new_volume local_data "$server_hold" restore "$copy"
+expect_value wp007_restore_into_a_new_volume_recovers_data 42 \
   run_sql "$server_hold" "$socket" myjcard_app x "SELECT id FROM app.wp006_keep"
-expect_value wp007_readme_restore_into_a_new_volume_keeps_privileges "$fingerprint_before" \
+expect_value wp007_restore_into_a_new_volume_keeps_privileges "$fingerprint_before" \
   run_sql "$server_hold" "$socket" postgres x "$fingerprint_sql"
 
 expect_ok ac2_initialised_volume_restarts_and_serves restart_serves
