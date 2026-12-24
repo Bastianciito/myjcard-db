@@ -6,14 +6,15 @@ PostgreSQL image of myjcard, a personal spaced-repetition web app: server config
 
 | Path | Purpose |
 |------|---------|
-| `image/Dockerfile` | Official `postgres:18` image pinned by digest, running as `postgres` |
+| `image/Dockerfile` | Official `postgres:18` image pinned by digest, running as `postgres` and without `gosu`: it refuses to start as root |
 | `image/entrypoint.sh` | Wraps the official entrypoint: validates every input before initdb and refuses a half-initialised data directory |
 | `image/lib/inputs.sh` | Input validation shared by the entrypoint and the initdb scripts |
 | `image/postgresql.conf` | Server configuration |
 | `image/initdb/` | First-start scripts: `pg_hba.conf`, roles, database privileges, extensions, then the completion marker |
 | `compose.dev.yaml` | Local database on `127.0.0.1:5432` |
 | `.env.example` | Development-only credentials |
-| `tests/privileges.sh` | Role, privilege and authentication test against throwaway containers |
+| `tests/privileges.sh` | Role, privilege and authentication test against throwaway containers; also the image check of the workflows |
+| `.github/workflows/` | Callers of the shared workflows of [`myjcard-ci`](https://github.com/Bastianciito/myjcard-ci) |
 
 ## Roles
 
@@ -64,6 +65,12 @@ DUMP
 )
 ```
 
+   Then check the copy, with its own name in the command, and continue only if it ends without an error:
+
+```sh
+docker compose -f compose.dev.yaml exec -T postgres pg_restore -f /dev/null <myjcard-YYYYMMDDTHHMMSSZ.dump
+```
+
 2. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
 3. Run `just up`, which recreates the container with the current image and keeps the volume.
 4. Run the initdb scripts again; they are idempotent and touch no table. Sessions already open keep their old limits until they reconnect:
@@ -89,7 +96,9 @@ PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -w --clean --if-exists --single-trans
 ' <myjcard-YYYYMMDDTHHMMSSZ.dump
 ```
 
-If the database does not start, or the restore fails because of objects created after the copy, run `just reset`, which deletes the local data, and then the same command.
+If the database does not start, or the restore fails because of objects created after the copy, the way back is `just reset`, which deletes the local data, and then the same command.
+
+Run `just reset` only if the copy passed the check of step 1. If the check or the restore ever reported `end of file` or `could not uncompress`, the copy is damaged: do not reset, because the database may be the only good copy left.
 
 ## Development
 
@@ -102,11 +111,15 @@ Requirements: `git`, [`just`](https://just.systems), [`pre-commit`](https://pre-
 | `just reset` | Deletes the volume and starts again from scratch |
 | `just psql [role]` | `psql` inside the container, as `myjcard_app` by default |
 | `just logs` | Follows the database logs |
-| `just check` | `gitleaks` and `sqlfluff` through `pre-commit`, image build and `tests/privileges.sh` |
+| `just check` | `gitleaks`, `sqlfluff` and the comment and private file checks of `myjcard-ci` through `pre-commit`, image build and `tests/privileges.sh` |
 | `just test` | Image build and `tests/privileges.sh` only |
 | `just hooks` | Installs the `pre-commit` and `commit-msg` git hooks |
 
 `tests/privileges.sh` starts its own containers and network with random passwords, never reads `.env`, and removes everything it created.
+
+## Releases
+
+`release-please` keeps a release pull request open; merging it publishes the signed image `ghcr.io/bastianciito/myjcard-db` with that version. Commits of type `feat`, `fix`, `deps`, `perf`, `revert`, `build` and `refactor` cause a release, so a change to `image/` must use one of them. A weekly run scans the published image.
 
 ## Contributing
 
