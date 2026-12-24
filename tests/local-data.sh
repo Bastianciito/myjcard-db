@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ -z "${DEFAULT_SIGNALS:-}" ]; then
+  DEFAULT_SIGNALS=yes exec python3 -I -c 'import os, signal, sys
+for name in ("SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"):
+    signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execvp("bash", ["bash"] + sys.argv[1:])' "$0" "$@"
+fi
+
 image="${1:?usage: tests/local-data.sh IMAGE}"
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 project="myjcard-db-recipes-$$-$(date +%s)"
@@ -13,6 +20,7 @@ export COMPOSE_PROJECT_NAME="$project" TEST_PROJECT="$project" REAL_DOCKER="$rea
 export UNREACHABLE_FILE="$bin/unreachable"
 
 cleanup() {
+  "$real_docker" rm -f "$project-other" >/dev/null 2>&1 || true
   "$real_docker" rm -fv "$project-postgres-1" >/dev/null 2>&1 || true
   "$real_docker" volume rm "${project}_pgdata" >/dev/null 2>&1 || true
   "$real_docker" network rm "${project}_default" >/dev/null 2>&1 || true
@@ -23,16 +31,21 @@ trap cleanup EXIT
 cat >"$bin/docker" <<'SHIM'
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'exit 130' HUP INT QUIT TERM
 refuse() {
+  local status=$?
+  ((status <= 128)) || exit "$status"
   echo "refused: $1" >&2
   : >"$GUARD_FILE"
   exit 99
 }
-[ "${*:1:3}" = "compose -f compose.dev.yaml" ] || refuse "unexpected docker command: $*"
+volumes_of_the_test_project="volume ls -q --filter label=com.docker.compose.project=${TEST_PROJECT:-}"
+[ "${*:1:3}" = "compose -f compose.dev.yaml" ] || [ "$*" = "$volumes_of_the_test_project" ] || refuse "unexpected docker command: $*"
 [ -n "${TEST_PROJECT:-}" ] || refuse "no test project"
 [ "${COMPOSE_PROJECT_NAME:-}" = "$TEST_PROJECT" ] || refuse "COMPOSE_PROJECT_NAME is not the test project"
 grep -Fxq "name: $TEST_PROJECT" compose.dev.yaml || refuse "compose.dev.yaml does not name the test project"
-name="$("$REAL_DOCKER" compose -f compose.dev.yaml config --format json | jq -r .name)" || refuse "no Compose project"
+config="$("$REAL_DOCKER" compose -f compose.dev.yaml config --format json)" || refuse "no Compose project"
+name="$(jq -r .name <<<"$config")" || refuse "no Compose project"
 [ "$name" = "$TEST_PROJECT" ] || refuse "the Compose project is $name"
 [ ! -e "$UNREACHABLE_FILE" ] || { echo "injected: docker is unreachable" >&2; exit 1; }
 export SCRIPT_PID="$PPID"
@@ -56,6 +69,8 @@ cat >"$bin/fake-docker" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "$*" == *" config "* ]]; then
+  [ -z "${FAKE_EXIT:-}" ] || exit "$FAKE_EXIT"
+  [ -z "${FAKE_SIGNAL:-}" ] || { kill -s "$FAKE_SIGNAL" 0; sleep 1; }
   printf '{"name": "%s"}\n' "$FAKE_PROJECT"
 else
   printf '%s\n' "$*" >>"$FAKE_CALLS"
@@ -309,12 +324,38 @@ deletion_finishes_when_interrupted() {
   kill -s "$signal" -- "-$reset_group" 2>/dev/null || true
   wait "$reset_group" || true
   grep -q 'can no longer be stopped' "$bin/reset-output" || { cat "$bin/reset-output"; return 1; }
+  if grep -E 'nothing was deleted|may still be blocked' "$bin/reset-output"; then return 1; fi
   wait_until yes deletion_ended || { printf 'the script still runs'; return 1; }
   recipe up || return 1
   tables="$(app_tables 2>&1)"
   [ "$tables" = 0 ] || { printf 'tables: %s, output: %s' "$tables" "$(<"$bin/reset-output")"; return 1; }
 }
 deletion_ended() { pgrep -g "$reset_group" >/dev/null || echo yes; }
+container() { "$real_docker" inspect "$project-postgres-1" --format '{{.Id}}'; }
+reset_in_a_terminal_that_stops_background_output() {
+  PATH="$bin:$PATH" python3 -I - <<'TERMINAL'
+import os, pty, select, signal, sys, termios, time
+pid, terminal = pty.fork()
+if pid == 0:
+    settings = termios.tcgetattr(0)
+    settings[3] |= termios.TOSTOP
+    termios.tcsetattr(0, termios.TCSANOW, settings)
+    os.execvp("just", ["just", "reset"])
+deadline = time.time() + 90
+while time.time() < deadline:
+    if select.select([terminal], [], [], 1)[0]:
+        try:
+            data = os.read(terminal, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+        sys.stdout.buffer.write(data)
+print("the reset froze")
+os.kill(pid, signal.SIGKILL)
+sys.exit(1)
+TERMINAL
+}
 superuser_elsewhere() {
   PATH="$bin:$PATH" docker compose -f compose.dev.yaml exec -T postgres bash -c \
     'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -q -w -tA -h /var/run/postgresql -U postgres -d postgres -c "$1"' _ "$1" </dev/null
@@ -361,6 +402,26 @@ guard_stops() {
   [ ! -s "$bin/calls" ] || { printf 'reached docker: %s' "$(<"$bin/calls")"; return 1; }
 }
 
+interrupted_guard_reaches_nothing() {
+  local guard
+  : >"$bin/calls"
+  set -m
+  env REAL_DOCKER="$bin/fake-docker" FAKE_PROJECT="$project" FAKE_CALLS="$bin/calls" "$@" \
+    "$bin/docker" compose -f compose.dev.yaml ps >/dev/null 2>&1 &
+  guard=$!
+  set +m
+  if wait "$guard"; then
+    printf 'not stopped'
+    return 1
+  fi
+  [ ! -s "$bin/calls" ] || { printf 'reached docker: %s' "$(<"$bin/calls")"; return 1; }
+  [ ! -e "$GUARD_FILE" ] || { rm "$GUARD_FILE"; printf 'reported as a wrong project'; return 1; }
+}
+
+for signal in HUP INT QUIT TERM; do
+  expect_ok "wp007_tests_do_not_take_${signal}_for_a_wrong_project" interrupted_guard_reaches_nothing FAKE_SIGNAL="$signal"
+done
+expect_ok wp007_tests_do_not_take_an_interrupted_docker_for_a_wrong_project interrupted_guard_reaches_nothing FAKE_EXIT=130
 expect_ok wp007_tests_stop_without_a_project_name guard_stops COMPOSE_PROJECT_NAME=
 expect_ok wp007_tests_stop_with_another_project_name guard_stops COMPOSE_PROJECT_NAME=another-project
 expect_ok wp007_tests_stop_when_compose_resolves_another_project guard_stops FAKE_PROJECT=another-project
@@ -505,15 +566,30 @@ for signal in HUP INT QUIT TERM; do
 done
 stopped_reset when_interrupted_again_while_stopping "injected failure" \
   env FAIL_ON="ALLOW_CONNECTIONS false" HOOK_ON="ALLOW_CONNECTIONS true" HOOK='kill -TERM "$SCRIPT_PID"' PATH="$bin:$PATH" just reset
+original_container="$(container)"
 stopped_reset when_the_container_was_already_stopped "injected failure" \
   env FAIL_ON="down --volumes" HOOK_ON="down --volumes" HOOK='"$REAL_DOCKER" stop "$TEST_PROJECT-postgres-1"' \
   PATH="$bin:$PATH" just reset
+expect_value wp007_the_stopped_container_is_started_and_not_replaced "$original_container" container
 expect_refusal wp007_reset_says_when_connections_may_stay_blocked "may still be blocked.*README" \
   env HOOK_ON="down --volumes" HOOK=': >"$UNREACHABLE_FILE"; exit 1' PATH="$bin:$PATH" just reset
 rm "$UNREACHABLE_FILE"
 expect_value wp007_the_block_stayed_behind f superuser_elsewhere "SELECT datallowconn FROM pg_database WHERE datname = 'myjcard'"
 expect_ok wp007_readme_allows_connections_again allow_connections_as_written
 expect_value wp007_connections_work_after_the_readme_command 7 data
+
+"$real_docker" create --name "$project-other" -v "${project}_pgdata:/held" "$image" true >/dev/null
+expect_refusal wp007_reset_fails_when_the_volume_was_not_deleted "volume ${project}_pgdata was not deleted.*just reset delete-local-data" \
+  reset_as_written
+expect_value wp007_the_volume_was_really_not_deleted "$volume" volume_created
+expect_ok wp007_up_after_a_volume_that_was_not_deleted recipe up
+expect_ok wp007_readme_allows_connections_after_a_volume_that_was_not_deleted allow_connections_as_written
+expect_value wp007_data_survives_a_volume_that_was_not_deleted 7 data
+expect_refusal wp007_confirmed_reset_fails_when_the_volume_was_not_deleted \
+  "volume ${project}_pgdata was not deleted.*just reset delete-local-data" recipe reset delete-local-data
+"$real_docker" rm "$project-other" >/dev/null
+expect_ok wp007_up_after_a_confirmed_reset_that_failed recipe up
+expect_value wp007_data_survives_a_confirmed_reset_that_failed 7 data
 failed_reset halfway_through_its_backup "saved no copy" env FAIL_ON=pg_dump PATH="$bin:$PATH" just reset
 if fresh="$(reset_as_written 2>"$bin/reset-errors" | grep '^myjcard-.*\.dump$')"; then
   pass wp007_reset_prints_the_name_of_its_fresh_copy
@@ -547,6 +623,9 @@ for signal in HUP INT QUIT TERM; do
     expect_ok "wp007_deletion_finishes_after_${signal}_at_${delay//./_}_s" deletion_finishes_when_interrupted "$signal" "$delay"
   done
 done
+as_owner "CREATE TABLE IF NOT EXISTS app.kept (id int)"
+expect_ok wp007_reset_does_not_freeze_with_tostop reset_in_a_terminal_that_stops_background_output
+expect_value wp007_reset_with_tostop_deletes_the_data 0 app_tables
 expect_ok wp007_copy_restores_after_an_interrupted_deletion restore "$copy"
 
 volume="$(volume_created)"
