@@ -84,11 +84,11 @@ copy=myjcard-YYYYMMDDTHHMMSSZ.dump
 just verify "$copy" && just reset delete-local-data && just restore "$copy"
 ```
 
-If one of these commands is killed by force (`kill -9`, a crash of the computer), or says that something may be unfinished:
+If one of these commands is killed by force (`kill -9`, a crash of the computer), or says that something may be unfinished or was not deleted:
 
 - **`just backup` or `just reset`** can leave a `myjcard-*.dump.partial` file, which holds your data. Delete it with `rm myjcard-*.dump.partial`. The next backup removes the temporary database.
 - **`just restore`** can still finish inside the server without telling you. Run `docker compose -f compose.dev.yaml restart` to end it, and then check the data: it is either as before or the copy, never a mix.
-- **`just reset`** blocks new connections just before it deletes. Once the deletion starts, Ctrl-C no longer stops it; run `just up` afterwards. After a forced kill, the block can stay behind: run `just up`. If the database is empty, the deletion had finished: restore the new copy. If you get `not currently accepting connections`, nothing was deleted, and this allows connections again:
+- **`just reset`** blocks new connections just before it deletes. Once the deletion starts, Ctrl-C no longer stops it; run `just up` afterwards. After a forced kill, or if the volume could not be deleted, the block can stay behind: run `just up`. If the database is empty, the deletion had finished: restore the new copy. If you get `not currently accepting connections`, nothing was deleted, and this allows connections again:
 
 ```sh
 docker compose -f compose.dev.yaml exec -T postgres bash -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -w -h /var/run/postgresql -U postgres -c "ALTER DATABASE myjcard ALLOW_CONNECTIONS true"'
@@ -104,7 +104,7 @@ To apply the current roles, privileges and `pg_hba.conf` to a database that alre
 just backup
 ```
 
-   It works with a container of an earlier image. If that container is stopped, start it first with `docker compose -f compose.dev.yaml start --wait`, not with `just up`, which replaces it. If it no longer exists, for example after `just down`, do steps 2 and 3, then run `just backup` before step 4.
+   It works with a container of an earlier image. If that container is stopped, start it first with `docker compose -f compose.dev.yaml up -d --wait --no-build --no-recreate`, not with `just up`, which replaces it. If it no longer exists, for example after `just down`, do steps 2 and 3, then run `just backup` before step 4.
 
 2. Add the line `MYJCARD_METRICS_PASSWORD=dev_metrics` to `.env` if it is missing.
 3. Run `just up`, which recreates the container with the current image and keeps the volume.
