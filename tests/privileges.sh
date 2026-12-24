@@ -523,23 +523,76 @@ readme_check() {
 }
 
 readme_check_refuses_incomplete_copies() {
-  local size missing output
+  local size missing output copy="$readme_dir/work/myjcard-cut.dump"
   size="$(wc -c <"$readme_dir/work/myjcard-first.dump")"
-  for missing in 1 100 "$((size / 2))" "$size"; do
-    head -c "$((size - missing))" "$readme_dir/work/myjcard-first.dump" >"$readme_dir/work/myjcard-cut.dump"
+  for missing in 1 100 "$((size / 2))" all; do
+    : >"$copy"
+    [ "$missing" = all ] || head -c "$((size - missing))" "$readme_dir/work/myjcard-first.dump" >"$copy"
     if output="$(readme_check "$server_upgrade" cut)"; then
       printf 'accepted a copy with %s bytes missing' "$missing"
       return 1
     fi
     grep -q 'pg_restore: error' <<<"$output" || { printf '%s' "$output"; return 1; }
+    [ ! -e "$copy.sha256" ] || { printf 'saved the checksum of an incomplete copy'; return 1; }
   done
 }
 
-readme_checks_copy_before_update_and_reset() {
-  awk '/^docker compose .* pg_restore -f \/dev\/null </ {check = NR}
-    /^docker compose .*UPGRADE/ {upgrade = NR}
-    /Run `just reset` only if .* check/ {reset = NR}
-    END {exit !(check && check < upgrade && check < reset)}' "$repo_root/README.md"
+readme_checks_copy_before_update() {
+  awk '/pg_restore -f \/dev\/null </ {check = NR} /^docker compose .*UPGRADE/ {upgrade = NR}
+    END {exit !(check && check < upgrade)}' "$repo_root/README.md"
+}
+
+readme_reset() {
+  rm -f "$readme_dir/reset"
+  mkdir -p "$readme_dir/bin"
+  printf '#!/usr/bin/env bash\necho "$*" >"%s"\n' "$readme_dir/reset" >"$readme_dir/bin/just"
+  chmod 0755 "$readme_dir/bin/just"
+  readme_date=unused run_readme_block "$server_upgrade" \
+    "$(readme_block_with "just reset" | sed "s/myjcard-YYYYMMDDTHHMMSSZ/myjcard-$1/g")"
+}
+
+readme_reset_runs_for_an_intact_copy() {
+  readme_reset first || return 1
+  [ "$(cat "$readme_dir/reset")" = reset ]
+}
+
+change_one_byte() {
+  local byte
+  byte="$(od -An -tu1 -j "$2" -N 1 "$1" | tr -d ' ')"
+  printf "\\$(printf '%03o' "$(((byte + 1) % 60))")" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+
+reset_is_refused() {
+  local output
+  if output="$(readme_reset "$1")"; then
+    printf 'reset with an unverified copy: %s' "$output"
+    return 1
+  fi
+  [ ! -e "$readme_dir/reset" ] || { printf 'reset ran'; return 1; }
+  [ "$output" != 'README block not found' ] || { printf '%s' "$output"; return 1; }
+}
+
+readme_reset_refuses_a_copy_with_one_changed_byte() {
+  local copy="$readme_dir/work/myjcard-altered.dump" seconds_of_creation=13 saved
+  cp "$readme_dir/work/myjcard-first.dump" "$copy"
+  readme_check "$server_upgrade" altered || return 1
+  saved="$(cat "$copy.sha256")"
+  change_one_byte "$copy" "$seconds_of_creation"
+  ! cmp -s "$copy" "$readme_dir/work/myjcard-first.dump" || { printf 'the copy did not change'; return 1; }
+  docker exec -i "$server_upgrade" pg_restore -f /dev/null <"$copy" 2>&1 ||
+    { printf 'pg_restore already refuses this change'; return 1; }
+  reset_is_refused altered || return 1
+  if readme_check "$server_upgrade" altered >/dev/null; then
+    printf 'the check replaced a saved checksum'
+    return 1
+  fi
+  [ "$(cat "$copy.sha256")" = "$saved" ] || { printf 'the saved checksum changed'; return 1; }
+  reset_is_refused altered
+}
+
+readme_reset_refuses_a_copy_without_checksum() {
+  cp "$readme_dir/work/myjcard-first.dump" "$readme_dir/work/myjcard-unchecked.dump"
+  reset_is_refused unchecked
 }
 
 dump_checksum() {
@@ -822,8 +875,8 @@ wait_ready "$server_ipv6"
 
 expect_ok ac1_dockerfile_from_official_postgres_18_by_digest from_is_pinned
 expect_ok wp007_image_ships_no_gosu image_has_no_gosu
-expect_ok wp007_start_as_root_is_refused init_aborts "$server_root" "gosu: (command )?not found"
-expect_ok wp007_start_as_root_stays_down stays_down_after_restart "$server_root" "gosu: (command )?not found"
+expect_ok wp007_start_as_root_is_refused init_aborts "$server_root" "error: run this image as the postgres user"
+expect_ok wp007_start_as_root_stays_down stays_down_after_restart "$server_root" "error: run this image as the postgres user"
 expect_value ac1_server_major_version_is_18 18 \
   as_superuser "SELECT current_setting('server_version_num')::int / 10000"
 expect_value ac1_volume_mounted_at_var_lib_postgresql /var/lib/postgresql mount_destinations
@@ -1196,9 +1249,12 @@ expect_ok wp007_readme_suggests_dump_before_upgrade readme_suggests_dump_before_
 expect_ok wp007_readme_dump_runs_as_written readme_dump first "$server_upgrade"
 expect_value wp007_readme_dump_contains_existing_data 1 dump_lists_kept_table first
 expect_value wp007_readme_dump_is_readable_only_by_its_owner 1 dump_permissions
-expect_ok wp007_readme_checks_copy_before_update_and_reset readme_checks_copy_before_update_and_reset
+expect_ok wp007_readme_checks_copy_before_update readme_checks_copy_before_update
 expect_ok wp007_readme_check_accepts_a_complete_copy readme_check "$server_upgrade" first
 expect_ok wp007_readme_check_refuses_incomplete_copies readme_check_refuses_incomplete_copies
+expect_ok wp007_readme_reset_runs_for_an_intact_copy readme_reset_runs_for_an_intact_copy
+expect_ok wp007_readme_reset_refuses_a_copy_with_one_changed_byte readme_reset_refuses_a_copy_with_one_changed_byte
+expect_ok wp007_readme_reset_refuses_a_copy_without_checksum readme_reset_refuses_a_copy_without_checksum
 first_dump="$(dump_checksum first)" || true
 expect_error wp007_readme_dump_refuses_an_existing_file "cannot overwrite existing file" \
   readme_dump first "$server_upgrade"

@@ -9,10 +9,13 @@ default:
 hooks: (_require "pre-commit")
     pre-commit install --install-hooks --hook-type pre-commit --hook-type commit-msg
 
-check: lint test
+check: lint release-config test
 
 lint: (_require "pre-commit")
     pre-commit run --all-files
+
+release-config: (_require "jq")
+    tests/release.sh
 
 build: (_require "docker")
     docker build --tag {{ test_image }} image
