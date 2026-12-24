@@ -9,6 +9,7 @@ server="$run_id-env"
 server_files="$run_id-files"
 server_missing="$run_id-missing"
 server_open="$run_id-open"
+server_root="$run_id-root"
 server_both="$run_id-both"
 server_admin="$run_id-admin"
 server_cidr_all="$run_id-cidr-all"
@@ -81,7 +82,7 @@ cleanup() {
   for metrics_case in "${origin_conflict_cases[@]}"; do
     docker rm -fv "$run_id-origins-${metrics_case%%=*}" >/dev/null 2>&1 || true
   done
-  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" \
+  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_root" "$server_both" \
     "$server_admin" "$server_cidr_all" "$server_cidr_inject" "$server_cidr_bad_ip" \
     "$server_samehost" "$server_ipv6" "$server_cidr_leading_zero" "$server_ipv6_colon" \
     "$server_ipv6_nine_groups" "$server_hold" "$half_seed" "$server_half" \
@@ -507,10 +508,38 @@ readme_dump() {
   readme_date="$1" run_readme_block "$2" "$(readme_block_with pg_dump)"
 }
 
-readme_restore() {
+readme_with_copy() {
   local block
-  block="$(readme_block_with pg_restore)"
+  block="$(readme_block_with "pg_restore $3")"
   readme_date=unused run_readme_block "$1" "${block//myjcard-YYYYMMDDTHHMMSSZ.dump/myjcard-$2.dump}"
+}
+
+readme_restore() {
+  readme_with_copy "$1" "$2" "-w --clean"
+}
+
+readme_check() {
+  readme_with_copy "$1" "$2" "-f /dev/null"
+}
+
+readme_check_refuses_incomplete_copies() {
+  local size missing output
+  size="$(wc -c <"$readme_dir/work/myjcard-first.dump")"
+  for missing in 1 100 "$((size / 2))" "$size"; do
+    head -c "$((size - missing))" "$readme_dir/work/myjcard-first.dump" >"$readme_dir/work/myjcard-cut.dump"
+    if output="$(readme_check "$server_upgrade" cut)"; then
+      printf 'accepted a copy with %s bytes missing' "$missing"
+      return 1
+    fi
+    grep -q 'pg_restore: error' <<<"$output" || { printf '%s' "$output"; return 1; }
+  done
+}
+
+readme_checks_copy_before_update_and_reset() {
+  awk '/^docker compose .* pg_restore -f \/dev\/null </ {check = NR}
+    /^docker compose .*UPGRADE/ {upgrade = NR}
+    /Run `just reset` only if .* check/ {reset = NR}
+    END {exit !(check && check < upgrade && check < reset)}' "$repo_root/README.md"
 }
 
 dump_checksum() {
@@ -620,6 +649,12 @@ mount_destinations() {
 
 image_user() {
   docker image inspect -f '{{.Config.User}}' "$image"
+}
+
+image_has_no_gosu() {
+  local found
+  found="$(docker run --rm --network none --user 0:0 --entrypoint find "$image" / -xdev -name 'gosu*')" || return 1
+  [ -z "$found" ] || { printf '%s' "$found"; return 1; }
 }
 
 from_is_pinned() {
@@ -744,6 +779,7 @@ POSTGRES_PASSWORD="$pw_postgres" \
   -e POSTGRES_PASSWORD -e MYJCARD_OWNER_PASSWORD -e MYJCARD_APP_PASSWORD \
   -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD -e MYJCARD_METRICS_PASSWORD "$image" >/dev/null
 
+start_with_dummy_passwords "$server_root" --user 0:0
 start_with_dummy_passwords "$server_open" -e PG_ALLOWED_CIDR=0.0.0.0/0
 start_with_dummy_passwords "$server_admin" -e POSTGRES_USER=admin
 start_with_dummy_passwords "$server_cidr_all" -e PG_ALLOWED_CIDR=all
@@ -785,6 +821,9 @@ wait_ready "$server_samehost"
 wait_ready "$server_ipv6"
 
 expect_ok ac1_dockerfile_from_official_postgres_18_by_digest from_is_pinned
+expect_ok wp007_image_ships_no_gosu image_has_no_gosu
+expect_ok wp007_start_as_root_is_refused init_aborts "$server_root" "gosu: (command )?not found"
+expect_ok wp007_start_as_root_stays_down stays_down_after_restart "$server_root" "gosu: (command )?not found"
 expect_value ac1_server_major_version_is_18 18 \
   as_superuser "SELECT current_setting('server_version_num')::int / 10000"
 expect_value ac1_volume_mounted_at_var_lib_postgresql /var/lib/postgresql mount_destinations
@@ -1157,6 +1196,9 @@ expect_ok wp007_readme_suggests_dump_before_upgrade readme_suggests_dump_before_
 expect_ok wp007_readme_dump_runs_as_written readme_dump first "$server_upgrade"
 expect_value wp007_readme_dump_contains_existing_data 1 dump_lists_kept_table first
 expect_value wp007_readme_dump_is_readable_only_by_its_owner 1 dump_permissions
+expect_ok wp007_readme_checks_copy_before_update_and_reset readme_checks_copy_before_update_and_reset
+expect_ok wp007_readme_check_accepts_a_complete_copy readme_check "$server_upgrade" first
+expect_ok wp007_readme_check_refuses_incomplete_copies readme_check_refuses_incomplete_copies
 first_dump="$(dump_checksum first)" || true
 expect_error wp007_readme_dump_refuses_an_existing_file "cannot overwrite existing file" \
   readme_dump first "$server_upgrade"
