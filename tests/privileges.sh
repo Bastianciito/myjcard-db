@@ -9,6 +9,7 @@ server="$run_id-env"
 server_files="$run_id-files"
 server_missing="$run_id-missing"
 server_open="$run_id-open"
+server_root="$run_id-root"
 server_both="$run_id-both"
 server_admin="$run_id-admin"
 server_cidr_all="$run_id-cidr-all"
@@ -64,6 +65,7 @@ server_upgrade="$run_id-upgrade"
 secrets_dir="$(mktemp -d)"
 compose_dir="$(mktemp -d)"
 hold_dir="$(mktemp -d)"
+readme_dir="$(mktemp -d)"
 data_dir=/var/lib/postgresql/18/docker
 marker="$data_dir/myjcard-initdb-complete"
 healthcheck_args=(pg_isready -h 127.0.0.1 -U myjcard_app -d myjcard)
@@ -80,14 +82,14 @@ cleanup() {
   for metrics_case in "${origin_conflict_cases[@]}"; do
     docker rm -fv "$run_id-origins-${metrics_case%%=*}" >/dev/null 2>&1 || true
   done
-  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_both" \
+  docker rm -fv "$server" "$server_files" "$server_missing" "$server_open" "$server_root" "$server_both" \
     "$server_admin" "$server_cidr_all" "$server_cidr_inject" "$server_cidr_bad_ip" \
     "$server_samehost" "$server_ipv6" "$server_cidr_leading_zero" "$server_ipv6_colon" \
     "$server_ipv6_nine_groups" "$server_hold" "$half_seed" "$server_half" \
     "$client" "$server_metrics" "$client_metrics" "$server_missing_metrics" "$server_upgrade" >/dev/null 2>&1 || true
   docker volume rm "$half_volume" >/dev/null 2>&1 || true
   docker network rm "$network" "$metrics_network" >/dev/null 2>&1 || true
-  rm -rf "$secrets_dir" "$compose_dir" "$hold_dir"
+  rm -rf "$secrets_dir" "$compose_dir" "$hold_dir" "$readme_dir"
 }
 trap cleanup EXIT
 
@@ -463,11 +465,52 @@ upgraded_server_rejects_metrics_role_over_tcp() {
   return 1
 }
 
+readme_script() {
+  awk -v marker="$1" 'index($0, "<<\047" marker "\047") {inside = 1; next} $0 == marker {inside = 0} inside' \
+    "$repo_root/README.md"
+}
+
 run_readme_upgrade() {
   local script
-  script="$(awk "/<<'UPGRADE'\$/ {inside = 1; next} /^UPGRADE\$/ {inside = 0} inside" "$repo_root/README.md")"
+  script="$(readme_script UPGRADE)"
   [ -n "$script" ] || { printf 'README has no upgrade script'; return 1; }
   docker exec -i "$server_upgrade" bash -euo pipefail <<<"$script" 2>&1
+}
+
+local_data() {
+  local container="$1"
+  shift
+  mkdir -p "$readme_dir/bin" "$readme_dir/work"
+  cat >"$readme_dir/bin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+expected='compose -f compose.dev.yaml exec -T postgres'
+[ "${*:1:6}" = "$expected" ] || { echo "unexpected docker command: $*" >&2; exit 64; }
+exec "$REAL_DOCKER" exec -i "$README_CONTAINER" "${@:7}"
+SHIM
+  chmod 0755 "$readme_dir/bin/docker"
+  (
+    cd "$readme_dir/work"
+    REAL_DOCKER="$(command -v docker)" README_CONTAINER="$container" \
+      PATH="$readme_dir/bin:$PATH" "$repo_root/scripts/local-data.sh" "$@"
+  )
+}
+
+sort_of_megabytes() {
+  printf '%s' "SELECT count(pad) FROM (SELECT lpad(g::text, 1000) COLLATE \"C\" AS pad
+    FROM (SELECT generate_series(1, $1 * 1000) AS g) AS numbers ORDER BY pad OFFSET 0) AS sorted"
+}
+
+metrics_sort_below_limit_spills_to_disk() {
+  local plan
+  plan="$(from_metrics_subnet myjcard_metrics "EXPLAIN (ANALYZE, COSTS OFF) $(sort_of_megabytes 30)")" ||
+    { printf '%s' "$plan"; return 1; }
+  grep -Eq 'Disk: [0-9]+kB' <<<"$plan" || { printf '%s' "$plan"; return 1; }
+}
+
+metrics_login_with_unlimited_temp_files() {
+  PGPASSWORD="$pw_myjcard_metrics" docker exec -e PGPASSWORD -e PGOPTIONS='-c temp_file_limit=-1' \
+    "$client_metrics" psql -X -q -w -tA -h "$server_metrics" -U myjcard_metrics -d myjcard -c 'SELECT 1' 2>&1
 }
 
 no_secret_in_logs() {
@@ -531,6 +574,12 @@ mount_destinations() {
 
 image_user() {
   docker image inspect -f '{{.Config.User}}' "$image"
+}
+
+image_has_no_gosu() {
+  local found
+  found="$(docker run --rm --network none --user 0:0 --entrypoint find "$image" / -xdev -name 'gosu*')" || return 1
+  [ -z "$found" ] || { printf '%s' "$found"; return 1; }
 }
 
 from_is_pinned() {
@@ -655,6 +704,7 @@ POSTGRES_PASSWORD="$pw_postgres" \
   -e POSTGRES_PASSWORD -e MYJCARD_OWNER_PASSWORD -e MYJCARD_APP_PASSWORD \
   -e MYJCARD_RO_PASSWORD -e MYJCARD_BACKUP_PASSWORD -e MYJCARD_METRICS_PASSWORD "$image" >/dev/null
 
+start_with_dummy_passwords "$server_root" --user 0:0
 start_with_dummy_passwords "$server_open" -e PG_ALLOWED_CIDR=0.0.0.0/0
 start_with_dummy_passwords "$server_admin" -e POSTGRES_USER=admin
 start_with_dummy_passwords "$server_cidr_all" -e PG_ALLOWED_CIDR=all
@@ -696,6 +746,9 @@ wait_ready "$server_samehost"
 wait_ready "$server_ipv6"
 
 expect_ok ac1_dockerfile_from_official_postgres_18_by_digest from_is_pinned
+expect_ok wp007_image_ships_no_gosu image_has_no_gosu
+expect_ok wp007_start_as_root_is_refused init_aborts "$server_root" "error: run this image as the postgres user"
+expect_ok wp007_start_as_root_stays_down stays_down_after_restart "$server_root" "error: run this image as the postgres user"
 expect_value ac1_server_major_version_is_18 18 \
   as_superuser "SELECT current_setting('server_version_num')::int / 10000"
 expect_value ac1_volume_mounted_at_var_lib_postgresql /var/lib/postgresql mount_destinations
@@ -956,10 +1009,36 @@ expect_value wp006_metrics_cannot_see_statement_text_of_other_roles "<insufficie
 expect_ok wp006_metrics_connection_limit_is_five metrics_role_connection_limit_applies 5
 expect_error wp006_metrics_statement_timeout_applies "canceling statement due to statement timeout" \
   from_metrics_subnet myjcard_metrics "SELECT pg_sleep(8)"
-expect_value wp006_only_metrics_role_has_limits "myjcard_metrics:5:statement_timeout=5s" \
+expect_value wp006_only_metrics_role_has_limits "myjcard_metrics:5:statement_timeout=5s,temp_file_limit=64MB" \
   superuser_of_metrics_server "SELECT string_agg(format('%s:%s:%s', rolname, rolconnlimit,
     array_to_string(rolconfig, ',')), ',') FROM pg_roles
     WHERE rolname LIKE 'myjcard%' AND (rolconnlimit <> -1 OR rolconfig IS NOT NULL)"
+
+expect_value wp007_metrics_session_starts_with_temp_file_limit 64MB \
+  from_metrics_subnet myjcard_metrics "SHOW temp_file_limit"
+expect_error wp007_metrics_sort_above_limit_fails 'temporary file size exceeds "temp_file_limit"' \
+  from_metrics_subnet myjcard_metrics "SET statement_timeout = 0; $(sort_of_megabytes 100)"
+expect_value wp007_same_sort_completes_without_the_limit 100000 \
+  superuser_of_metrics_server "$(sort_of_megabytes 100)"
+expect_ok wp007_metrics_sort_below_limit_succeeds_on_disk metrics_sort_below_limit_spills_to_disk
+while IFS='|' read -r case_name statement; do
+  expect_error "wp007_metrics_cannot_${case_name}" 'permission denied to set parameter "temp_file_limit"' \
+    from_metrics_subnet myjcard_metrics "$statement"
+done <<'CASES'
+raise_limit_in_session|SET temp_file_limit = '1GB'
+remove_limit_in_session|SET temp_file_limit = -1
+raise_limit_in_transaction|BEGIN; SET LOCAL temp_file_limit = '1GB'
+raise_limit_with_set_config|SELECT set_config('temp_file_limit', '1GB', false)
+reset_limit_in_session|RESET temp_file_limit
+raise_limit_of_own_role|ALTER ROLE myjcard_metrics SET temp_file_limit = '1GB'
+raise_limit_of_own_role_in_database|ALTER ROLE myjcard_metrics IN DATABASE myjcard SET temp_file_limit = '1GB'
+reset_limit_of_own_role|ALTER ROLE myjcard_metrics RESET temp_file_limit
+CASES
+expect_error wp007_metrics_cannot_remove_limit_at_login 'permission denied to set parameter "temp_file_limit"' \
+  metrics_login_with_unlimited_temp_files
+expect_value wp007_metrics_reset_all_keeps_temp_file_limit "temp_file_limit=64MB" \
+  from_metrics_subnet myjcard_metrics "BEGIN; ALTER ROLE myjcard_metrics RESET ALL;
+    SELECT array_to_string(rolconfig, ',') FROM pg_roles WHERE rolname = current_user; ROLLBACK"
 
 compose_rendered="$(compose_config)" || true
 expect_ok ac4_compose_dev_config_is_valid compose_contains '"name": "myjcard-dev"'
@@ -1038,6 +1117,8 @@ wait_ready "$server_upgrade"
 expect_ok scr025_upgrade_precondition_volume_without_metrics_role downgrade_to_volume_without_metrics_role
 expect_error scr025_upgrade_precondition_metrics_cannot_log_in "password authentication failed" \
   run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT 1"
+copy="$(local_data "$server_upgrade" backup)" || true
+expect_ok wp007_backup_of_the_volume_before_the_update test -s "$readme_dir/work/$copy"
 expect_ok scr025_readme_upgrade_runs run_readme_upgrade
 expect_value scr025_readme_upgrade_matches_a_new_volume "$fingerprint_before" \
   run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
@@ -1046,7 +1127,24 @@ expect_value scr025_readme_upgrade_keeps_data 42 \
 expect_value scr025_readme_upgrade_adds_metrics_role myjcard_metrics \
   run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SELECT current_user"
 expect_ok scr025_readme_upgrade_applies_new_hba upgraded_server_rejects_metrics_role_over_tcp
+expect_ok wp007_upgrade_precondition_metrics_role_without_temp_file_limit \
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "ALTER ROLE myjcard_metrics RESET temp_file_limit"
 expect_ok scr025_readme_upgrade_can_run_twice run_readme_upgrade
+expect_value wp007_readme_upgrade_limits_existing_metrics_role 64MB \
+  run_sql "$server_upgrade" "$socket" myjcard_metrics "$pw_myjcard_metrics" "SHOW temp_file_limit"
+
+expect_ok wp007_restore_precondition_data_changed run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" \
+  "UPDATE app.wp006_keep SET id = 7"
+expect_ok wp007_restore_runs_on_the_updated_volume local_data "$server_upgrade" restore "$copy"
+expect_value wp007_restore_recovers_data 42 \
+  run_sql "$client" "$server_upgrade" myjcard_app "$pw_myjcard_app" "SELECT id FROM app.wp006_keep"
+expect_value wp007_restore_keeps_roles_and_privileges "$fingerprint_before" \
+  run_sql "$server_upgrade" "$socket" postgres "$pw_postgres" "$fingerprint_sql"
+expect_ok wp007_restore_into_a_new_volume local_data "$server_hold" restore "$copy"
+expect_value wp007_restore_into_a_new_volume_recovers_data 42 \
+  run_sql "$server_hold" "$socket" myjcard_app x "SELECT id FROM app.wp006_keep"
+expect_value wp007_restore_into_a_new_volume_keeps_privileges "$fingerprint_before" \
+  run_sql "$server_hold" "$socket" postgres x "$fingerprint_sql"
 
 expect_ok ac2_initialised_volume_restarts_and_serves restart_serves
 
