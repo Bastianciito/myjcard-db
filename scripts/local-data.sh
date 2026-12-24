@@ -178,9 +178,10 @@ restore() {
 
 allow_connections() {
   local attempt
-  for attempt in 1 2 3; do
-    ((attempt == 1)) || docker compose -f compose.dev.yaml start --wait >&2 || true
+  for attempt in {1..30}; do
     if query postgres "ALTER DATABASE myjcard ALLOW_CONNECTIONS true"; then return 0; fi
+    docker compose -f compose.dev.yaml start >&2 || ((attempt < 3)) || return 1
+    sleep 1
   done
   return 1
 }
@@ -195,17 +196,23 @@ report_stopped_reset() {
   elif [[ -z "$deletion_started" ]]; then
     printf 'error: nothing was deleted, but connections to myjcard may still be blocked; see README.md\n' >&2
   else
-    printf 'error: the data may be deleted, or connections to it may still be blocked; the new copy has it all; see README.md\n' >&2
+    printf 'error: connections to myjcard may still be blocked; the new copy has all the data; see README.md\n' >&2
   fi
   exit "$status"
 }
 
 delete_local_data() {
+  local project remaining
+  project="$(docker compose -f compose.dev.yaml config | sed -n 's/^name: //p')"
+  [[ -n "$project" ]] || fail "nothing was deleted; Compose gave no project name"
   docker compose -f compose.dev.yaml down --volumes
+  remaining="$(docker volume ls -q --filter "label=com.docker.compose.project=$project")"
+  [[ -z "$remaining" ]] ||
+    fail "volume $remaining was not deleted: remove the containers that docker ps -a --filter volume=$remaining lists, then run just reset $disposable"
 }
 
 reset() {
-  local written
+  local written output status=0
   case "$1" in
     "$disposable")
       delete_local_data
@@ -223,12 +230,16 @@ reset() {
   query postgres "ALTER DATABASE myjcard ALLOW_CONNECTIONS false"
   require_no_sessions
   [[ "$(written_rows)" == "$written" ]] || fail "the database changed during the backup; try again"
+  output="$(mktemp)"
   deletion_started=yes
   trap '' HUP INT QUIT TERM
   printf 'deleting the local data; this can no longer be stopped\n' >&2
   set -m
-  delete_local_data </dev/null &
-  wait "$!"
+  (delete_local_data) </dev/null >"$output" 2>&1 &
+  wait "$!" || status=$?
+  cat "$output" >&2
+  rm -f "$output"
+  return "$status"
 }
 
 case "${1:-}" in
